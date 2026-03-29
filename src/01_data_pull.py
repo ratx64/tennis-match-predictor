@@ -1,0 +1,618 @@
+﻿from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import pandas as pd
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from config import settings
+from src.utils import clean_player_name, ensure_project_dirs, match_key, parse_date, remove_vig_two_way
+
+
+def _print(msg: str) -> None:
+    print(f"[01_data_pull] {msg}")
+
+
+def _first_present(columns: list[str], candidates: list[str]) -> str | None:
+    lower_map = {c.lower(): c for c in columns}
+    for c in candidates:
+        if c.lower() in lower_map:
+            return lower_map[c.lower()]
+    return None
+
+
+def _pick_cols(columns: Iterable[str], suffix: str) -> list[str]:
+    preferred_prefixes = ("B365", "PS", "Max", "Avg", "SJ", "EX", "LB", "GB", "CB", "IW")
+    selected: list[str] = []
+    for col in columns:
+        c = col.strip()
+        if not c.endswith(suffix):
+            continue
+        if any(c.startswith(prefix) for prefix in preferred_prefixes):
+            selected.append(c)
+    return selected
+
+
+def pull_sackmann(force_clone: bool = False) -> None:
+    """Clone/pull Jeff Sackmann ATP repository."""
+    local = settings.sackmann_local_dir
+    local.parent.mkdir(parents=True, exist_ok=True)
+
+    if force_clone and local.exists():
+        shutil.rmtree(local)
+
+    if not local.exists() or not any(local.iterdir()):
+        _print(f"Cloning Sackmann repo -> {local}")
+        try:
+            from git import Repo
+
+            Repo.clone_from(settings.sackmann_repo_url, local)
+        except Exception:
+            subprocess.run(["git", "clone", settings.sackmann_repo_url, str(local)], check=True)
+        return
+
+    _print("Pulling latest Sackmann data")
+    try:
+        from git import Repo
+
+        repo = Repo(local)
+        repo.remotes.origin.pull()
+    except Exception:
+        subprocess.run(["git", "-C", str(local), "pull"], check=True)
+
+
+def kaggle_supplement() -> None:
+    """Download and unzip Kaggle supplemental ATP dataset."""
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    settings.kaggle_download_dir.mkdir(parents=True, exist_ok=True)
+    api = KaggleApi()
+    api.authenticate()
+    _print(f"Downloading Kaggle dataset: {settings.kaggle_dataset}")
+    api.dataset_download_files(
+        settings.kaggle_dataset,
+        path=str(settings.kaggle_download_dir),
+        unzip=True,
+        quiet=False,
+    )
+
+
+def tennis_data_uk_odds(year: int | None = None) -> pd.DataFrame:
+    """Pull latest yearly odds workbook from tennis-data.co.uk."""
+    y = int(year or pd.Timestamp.now("UTC").year)
+    urls = [f"https://www.tennis-data.co.uk/{y}/{y}.xlsx", f"http://www.tennis-data.co.uk/{y}/{y}.xlsx"]
+
+    workbook: dict[str, pd.DataFrame] | None = None
+    last_error: Exception | None = None
+    for url in urls:
+        try:
+            _print(f"Downloading odds workbook: {url}")
+            workbook = pd.read_excel(url, sheet_name=None)
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+
+    if workbook is None:
+        raise RuntimeError(f"Failed to download tennis-data workbook for {y}: {last_error}")
+
+    frames: list[pd.DataFrame] = []
+    for sheet, df in workbook.items():
+        if df.empty:
+            continue
+        temp = df.copy()
+        temp["source_sheet"] = sheet
+        frames.append(temp)
+
+    if not frames:
+        raise RuntimeError("Workbook loaded but contained no rows")
+
+    raw = pd.concat(frames, ignore_index=True)
+    date_col = _first_present(raw.columns.tolist(), ["Date"])
+    winner_col = _first_present(raw.columns.tolist(), ["Winner", "winner_name"])
+    loser_col = _first_present(raw.columns.tolist(), ["Loser", "loser_name"])
+    surface_col = _first_present(raw.columns.tolist(), ["Surface"])
+
+    if not date_col or not winner_col or not loser_col:
+        raise RuntimeError("Could not find Date/Winner/Loser columns in tennis-data workbook")
+
+    winner_odds_cols = _pick_cols(raw.columns.tolist(), "W")
+    loser_odds_cols = _pick_cols(raw.columns.tolist(), "L")
+
+    odds = pd.DataFrame(
+        {
+            "match_date": pd.to_datetime(raw[date_col], dayfirst=True, errors="coerce"),
+            "winner_name": raw[winner_col].astype(str),
+            "loser_name": raw[loser_col].astype(str),
+            "surface": raw[surface_col].astype(str) if surface_col else "Hard",
+            "source_sheet": raw["source_sheet"].astype(str),
+        }
+    )
+
+    if winner_odds_cols:
+        winner_odds = raw[winner_odds_cols].apply(pd.to_numeric, errors="coerce")
+        odds["best_odds_w"] = winner_odds.max(axis=1)
+    else:
+        odds["best_odds_w"] = np.nan
+
+    if loser_odds_cols:
+        loser_odds = raw[loser_odds_cols].apply(pd.to_numeric, errors="coerce")
+        odds["best_odds_l"] = loser_odds.max(axis=1)
+    else:
+        odds["best_odds_l"] = np.nan
+
+    fair_probs = odds.apply(
+        lambda r: remove_vig_two_way(r.get("best_odds_w"), r.get("best_odds_l")),
+        axis=1,
+        result_type="expand",
+    )
+    odds[["fair_prob_w", "fair_prob_l"]] = fair_probs
+
+    odds = odds.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+    odds["winner_clean"] = odds["winner_name"].map(clean_player_name)
+    odds["loser_clean"] = odds["loser_name"].map(clean_player_name)
+    odds["join_key"] = odds.apply(
+        lambda r: match_key(r["match_date"], r["winner_name"], r["loser_name"]),
+        axis=1,
+    )
+    odds = odds.drop_duplicates(subset=["join_key"], keep="last")
+
+    out_path = settings.data_dir / "tennis_data_uk.csv"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    odds.to_csv(out_path, index=False)
+    _print(f"Saved tennis-data odds rows: {len(odds)} -> {out_path}")
+    return odds
+
+
+def _parse_sackmann_dates(series: pd.Series) -> pd.Series:
+    numeric = pd.to_numeric(series, errors="coerce")
+    return pd.to_datetime(numeric, format="%Y%m%d", errors="coerce")
+
+
+def _load_sackmann_matches() -> pd.DataFrame:
+    files = sorted(settings.sackmann_local_dir.glob("atp_matches_*.csv"))
+    if not files:
+        return pd.DataFrame()
+
+    keep_cols = {
+        "tourney_date",
+        "surface",
+        "winner_name",
+        "loser_name",
+        "winner_rank",
+        "loser_rank",
+        "winner_age",
+        "loser_age",
+        "winner_ht",
+        "loser_ht",
+        "winner_hand",
+        "loser_hand",
+        "w_ace",
+        "l_ace",
+        "w_df",
+        "l_df",
+        "w_svpt",
+        "l_svpt",
+        "w_1stWon",
+        "l_1stWon",
+        "w_2ndWon",
+        "l_2ndWon",
+        "w_bpSaved",
+        "l_bpSaved",
+        "w_bpFaced",
+        "l_bpFaced",
+        "best_of",
+        "minutes",
+        "round",
+        "tourney_name",
+        "tourney_level",
+        "match_num",
+    }
+
+    chunks: list[pd.DataFrame] = []
+    for path in files:
+        df = pd.read_csv(path, low_memory=False)
+        present = [c for c in df.columns if c in keep_cols]
+        slim = df[present].copy()
+        chunks.append(slim)
+
+    atp = pd.concat(chunks, ignore_index=True)
+    atp["match_date"] = _parse_sackmann_dates(atp["tourney_date"])
+    atp = atp.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+    atp["source"] = "sackmann"
+    _print(f"Loaded Sackmann rows: {len(atp)}")
+    return atp
+
+
+def _enrich_kaggle_two_player_schema(df: pd.DataFrame) -> pd.DataFrame:
+    cols = df.columns.tolist()
+    p1_col = _first_present(cols, ["Player_1", "player_1", "player1", "p1"])
+    p2_col = _first_present(cols, ["Player_2", "player_2", "player2", "p2"])
+
+    if "winner_name" not in df.columns:
+        win_col = _first_present(cols, ["Winner", "winner"])
+        if win_col:
+            df = df.rename(columns={win_col: "winner_name"})
+
+    if "loser_name" not in df.columns and p1_col and p2_col and "winner_name" in df.columns:
+        p1 = df[p1_col].astype(str).str.strip()
+        p2 = df[p2_col].astype(str).str.strip()
+        w = df["winner_name"].astype(str).str.strip()
+        loser = np.where(w.eq(p1), p2, np.where(w.eq(p2), p1, np.nan))
+        df["loser_name"] = loser
+
+    if p1_col and p2_col and "winner_name" in df.columns:
+        p1 = df[p1_col].astype(str).str.strip()
+        p2 = df[p2_col].astype(str).str.strip()
+        w = df["winner_name"].astype(str).str.strip()
+        w_is_p1 = w.eq(p1)
+
+        r1_col = _first_present(df.columns.tolist(), ["Rank_1", "rank_1", "WRank"])
+        r2_col = _first_present(df.columns.tolist(), ["Rank_2", "rank_2", "LRank"])
+        if "winner_rank" not in df.columns and r1_col and r2_col:
+            r1 = pd.to_numeric(df[r1_col], errors="coerce")
+            r2 = pd.to_numeric(df[r2_col], errors="coerce")
+            df["winner_rank"] = np.where(w_is_p1, r1, r2)
+            df["loser_rank"] = np.where(w_is_p1, r2, r1)
+
+        o1_col = _first_present(df.columns.tolist(), ["Odd_1", "odd_1"])
+        o2_col = _first_present(df.columns.tolist(), ["Odd_2", "odd_2"])
+        if "best_odds_w" not in df.columns and o1_col and o2_col:
+            o1 = pd.to_numeric(df[o1_col], errors="coerce")
+            o2 = pd.to_numeric(df[o2_col], errors="coerce")
+            df["best_odds_w"] = np.where(w_is_p1, o1, o2)
+            df["best_odds_l"] = np.where(w_is_p1, o2, o1)
+
+    if "best_odds_w" in df.columns and "best_odds_l" in df.columns:
+        imp_w = np.where(pd.to_numeric(df["best_odds_w"], errors="coerce") > 1, 1 / pd.to_numeric(df["best_odds_w"], errors="coerce"), np.nan)
+        imp_l = np.where(pd.to_numeric(df["best_odds_l"], errors="coerce") > 1, 1 / pd.to_numeric(df["best_odds_l"], errors="coerce"), np.nan)
+        total = imp_w + imp_l
+        df["fair_prob_w"] = np.where(total > 0, imp_w / total, np.nan)
+        df["fair_prob_l"] = np.where(total > 0, imp_l / total, np.nan)
+
+    return df
+
+
+def _load_kaggle_matches() -> pd.DataFrame:
+    if not settings.kaggle_download_dir.exists():
+        return pd.DataFrame()
+
+    required = {"winner_name", "loser_name"}
+    collected: list[pd.DataFrame] = []
+
+    for path in sorted(settings.kaggle_download_dir.rglob("*.csv")):
+        try:
+            df = pd.read_csv(path, low_memory=False)
+        except Exception:  # noqa: BLE001
+            continue
+
+        rename_map = {}
+        if "Date" in df.columns and "match_date" not in df.columns:
+            rename_map["Date"] = "match_date"
+        if "Surface" in df.columns and "surface" not in df.columns:
+            rename_map["Surface"] = "surface"
+        if "Winner" in df.columns and "winner_name" not in df.columns:
+            rename_map["Winner"] = "winner_name"
+        if "Loser" in df.columns and "loser_name" not in df.columns:
+            rename_map["Loser"] = "loser_name"
+        if rename_map:
+            df = df.rename(columns=rename_map)
+
+        df = _enrich_kaggle_two_player_schema(df)
+
+        if not required.issubset(set(df.columns)):
+            continue
+
+        if "match_date" in df.columns:
+            df["match_date"] = parse_date(df["match_date"])
+        elif "tourney_date" in df.columns:
+            df["match_date"] = _parse_sackmann_dates(df["tourney_date"])
+        else:
+            continue
+
+        if "surface" not in df.columns:
+            df["surface"] = "Hard"
+
+        minimal = pd.DataFrame(
+            {
+                "match_date": df["match_date"],
+                "surface": df["surface"],
+                "winner_name": df["winner_name"],
+                "loser_name": df["loser_name"],
+                "winner_rank": pd.to_numeric(df["winner_rank"], errors="coerce") if "winner_rank" in df.columns else np.nan,
+                "loser_rank": pd.to_numeric(df["loser_rank"], errors="coerce") if "loser_rank" in df.columns else np.nan,
+                "winner_age": pd.to_numeric(df["winner_age"], errors="coerce") if "winner_age" in df.columns else np.nan,
+                "loser_age": pd.to_numeric(df["loser_age"], errors="coerce") if "loser_age" in df.columns else np.nan,
+                "winner_ht": pd.to_numeric(df["winner_ht"], errors="coerce") if "winner_ht" in df.columns else np.nan,
+                "loser_ht": pd.to_numeric(df["loser_ht"], errors="coerce") if "loser_ht" in df.columns else np.nan,
+                "winner_hand": df["winner_hand"] if "winner_hand" in df.columns else np.nan,
+                "loser_hand": df["loser_hand"] if "loser_hand" in df.columns else np.nan,
+                "w_ace": pd.to_numeric(df["w_ace"], errors="coerce") if "w_ace" in df.columns else np.nan,
+                "l_ace": pd.to_numeric(df["l_ace"], errors="coerce") if "l_ace" in df.columns else np.nan,
+                "w_df": pd.to_numeric(df["w_df"], errors="coerce") if "w_df" in df.columns else np.nan,
+                "l_df": pd.to_numeric(df["l_df"], errors="coerce") if "l_df" in df.columns else np.nan,
+                "w_svpt": pd.to_numeric(df["w_svpt"], errors="coerce") if "w_svpt" in df.columns else np.nan,
+                "l_svpt": pd.to_numeric(df["l_svpt"], errors="coerce") if "l_svpt" in df.columns else np.nan,
+                "w_1stWon": pd.to_numeric(df["w_1stWon"], errors="coerce") if "w_1stWon" in df.columns else np.nan,
+                "l_1stWon": pd.to_numeric(df["l_1stWon"], errors="coerce") if "l_1stWon" in df.columns else np.nan,
+                "w_2ndWon": pd.to_numeric(df["w_2ndWon"], errors="coerce") if "w_2ndWon" in df.columns else np.nan,
+                "l_2ndWon": pd.to_numeric(df["l_2ndWon"], errors="coerce") if "l_2ndWon" in df.columns else np.nan,
+                "w_bpSaved": pd.to_numeric(df["w_bpSaved"], errors="coerce") if "w_bpSaved" in df.columns else np.nan,
+                "l_bpSaved": pd.to_numeric(df["l_bpSaved"], errors="coerce") if "l_bpSaved" in df.columns else np.nan,
+                "w_bpFaced": pd.to_numeric(df["w_bpFaced"], errors="coerce") if "w_bpFaced" in df.columns else np.nan,
+                "l_bpFaced": pd.to_numeric(df["l_bpFaced"], errors="coerce") if "l_bpFaced" in df.columns else np.nan,
+                "best_of": pd.to_numeric(df["best_of"], errors="coerce") if "best_of" in df.columns else (pd.to_numeric(df["Best of"], errors="coerce") if "Best of" in df.columns else np.nan),
+                "minutes": pd.to_numeric(df["minutes"], errors="coerce") if "minutes" in df.columns else np.nan,
+                "round": df["round"] if "round" in df.columns else (df["Round"] if "Round" in df.columns else np.nan),
+                "tourney_name": df["tourney_name"] if "tourney_name" in df.columns else (df["Tournament"] if "Tournament" in df.columns else np.nan),
+                "tourney_level": df["tourney_level"] if "tourney_level" in df.columns else (df["Series"] if "Series" in df.columns else np.nan),
+                "match_num": pd.to_numeric(df["match_num"], errors="coerce") if "match_num" in df.columns else np.nan,
+                "best_odds_w": pd.to_numeric(df["best_odds_w"], errors="coerce") if "best_odds_w" in df.columns else np.nan,
+                "best_odds_l": pd.to_numeric(df["best_odds_l"], errors="coerce") if "best_odds_l" in df.columns else np.nan,
+                "fair_prob_w": pd.to_numeric(df["fair_prob_w"], errors="coerce") if "fair_prob_w" in df.columns else np.nan,
+                "fair_prob_l": pd.to_numeric(df["fair_prob_l"], errors="coerce") if "fair_prob_l" in df.columns else np.nan,
+            }
+        )
+        minimal["source"] = f"kaggle:{path.name}"
+        collected.append(minimal)
+
+    if not collected:
+        return pd.DataFrame()
+
+    kaggle = pd.concat(collected, ignore_index=True)
+    kaggle = kaggle.dropna(subset=["match_date", "winner_name", "loser_name"])
+    _print(f"Loaded Kaggle rows: {len(kaggle)}")
+    return kaggle
+
+
+def merge_historical() -> pd.DataFrame:
+    atp = _load_sackmann_matches()
+    kaggle = _load_kaggle_matches()
+
+    frames = []
+    if not atp.empty:
+        frames.append(atp)
+    if not kaggle.empty:
+        frames.append(kaggle)
+
+    if not frames:
+        raise RuntimeError("No historical rows loaded from Sackmann or Kaggle")
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined["match_date"] = pd.to_datetime(combined["match_date"], errors="coerce")
+    combined = combined.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+
+    combined["join_key"] = combined.apply(
+        lambda r: match_key(r["match_date"], r["winner_name"], r["loser_name"]),
+        axis=1,
+    )
+    combined = combined.sort_values(["match_date", "source"]).drop_duplicates(subset=["join_key"], keep="last")
+
+    odds_path = settings.data_dir / "tennis_data_uk.csv"
+    if odds_path.exists():
+        odds = pd.read_csv(odds_path)
+        if "join_key" not in odds.columns:
+            odds["join_key"] = odds.apply(
+                lambda r: match_key(r.get("match_date"), r.get("winner_name"), r.get("loser_name")),
+                axis=1,
+            )
+        odds_cols = [
+            "join_key",
+            "best_odds_w",
+            "best_odds_l",
+            "fair_prob_w",
+            "fair_prob_l",
+            "source_sheet",
+        ]
+        odds_keep = [c for c in odds_cols if c in odds.columns]
+        combined = combined.merge(odds[odds_keep], on="join_key", how="left", suffixes=("", "_odds"))
+
+        # If historical odds already exist from Kaggle, only overwrite missing values with tennis-data.
+        for col in ["best_odds_w", "best_odds_l", "fair_prob_w", "fair_prob_l"]:
+            odds_col = f"{col}_odds"
+            if odds_col in combined.columns:
+                combined[col] = combined[col].combine_first(combined[odds_col])
+                combined = combined.drop(columns=[odds_col])
+
+        if "source_sheet" in combined.columns and "source_sheet_odds" in combined.columns:
+            combined["source_sheet"] = combined["source_sheet"].combine_first(combined["source_sheet_odds"])
+            combined = combined.drop(columns=["source_sheet_odds"])
+
+    combined = combined.sort_values("match_date").reset_index(drop=True)
+    settings.master_matches_path.parent.mkdir(parents=True, exist_ok=True)
+    combined.to_csv(settings.master_matches_path, index=False)
+    _print(f"Saved master matches: {len(combined)} rows -> {settings.master_matches_path}")
+    return combined
+
+
+def _fetch_available_tennis_sports() -> list[str]:
+    url = f"{settings.odds_api_base}/sports"
+    params = {"apiKey": settings.odds_api_key}
+    response = requests.get(url, params=params, timeout=30)
+    response.raise_for_status()
+
+    rows = response.json()
+    keys: list[str] = []
+    for row in rows:
+        key = str(row.get("key", "")).strip()
+        if not key.startswith("tennis_"):
+            continue
+        # Skip outrights markets if present as separate keys.
+        if key.endswith("_winner"):
+            continue
+        keys.append(key)
+
+    # Preserve order while deduplicating.
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in keys:
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(k)
+    return out
+
+
+def scrape_upcoming_with_odds() -> pd.DataFrame:
+    if not settings.odds_api_key:
+        raise RuntimeError("ODDS_API_KEY missing in environment/.env")
+
+    rows: list[dict[str, object]] = []
+
+    try:
+        discovered = _fetch_available_tennis_sports()
+    except Exception as exc:  # noqa: BLE001
+        _print(f"Could not discover sports list from Odds API: {exc}")
+        discovered = []
+
+    sport_keys = list(dict.fromkeys([*settings.odds_sports, *discovered]))
+
+    for sport in sport_keys:
+        url = f"{settings.odds_api_base}/sports/{sport}/odds/"
+        params = {
+            "apiKey": settings.odds_api_key,
+            "regions": settings.odds_regions,
+            "markets": settings.odds_markets,
+            "oddsFormat": "decimal",
+            "dateFormat": "iso",
+        }
+        _print(f"Pulling live odds: {sport}")
+        response = requests.get(url, params=params, timeout=30)
+        if response.status_code == 404:
+            _print(f"Sport not available for this endpoint/key: {sport}")
+            continue
+        response.raise_for_status()
+        events = response.json()
+
+        for event in events:
+            bookmakers = event.get("bookmakers", [])
+            best_price_by_player: dict[str, float] = {}
+            best_book_by_player: dict[str, str] = {}
+
+            for bookmaker in bookmakers:
+                book_key = bookmaker.get("key", "")
+                for market in bookmaker.get("markets", []):
+                    if market.get("key") != "h2h":
+                        continue
+                    for outcome in market.get("outcomes", []):
+                        name = str(outcome.get("name", "")).strip()
+                        price = outcome.get("price")
+                        try:
+                            price_f = float(price)
+                        except (TypeError, ValueError):
+                            continue
+                        if price_f <= 1:
+                            continue
+                        prev = best_price_by_player.get(name, 0.0)
+                        if price_f > prev:
+                            best_price_by_player[name] = price_f
+                            best_book_by_player[name] = str(book_key)
+
+            participants = [
+                str(event.get("home_team", "")).strip(),
+                str(event.get("away_team", "")).strip(),
+            ]
+            participants = [p for p in participants if p]
+            if len(participants) < 2:
+                participants = list(best_price_by_player.keys())
+
+            if len(participants) < 2:
+                continue
+
+            p1, p2 = participants[0], participants[1]
+            if p1 not in best_price_by_player or p2 not in best_price_by_player:
+                keys = list(best_price_by_player.keys())
+                if len(keys) < 2:
+                    continue
+                p1, p2 = keys[0], keys[1]
+
+            odds_1 = float(best_price_by_player[p1])
+            odds_2 = float(best_price_by_player[p2])
+            fair_1, fair_2 = remove_vig_two_way(odds_1, odds_2)
+
+            favorite = p1 if fair_1 >= fair_2 else p2
+            favorite_odds = odds_1 if favorite == p1 else odds_2
+            favorite_implied = fair_1 if favorite == p1 else fair_2
+
+            rows.append(
+                {
+                    "event_id": event.get("id"),
+                    "sport_key": sport,
+                    "commence_time": event.get("commence_time"),
+                    "surface": event.get("surface", "Hard"),
+                    "p1": p1,
+                    "p2": p2,
+                    "p1_best_odds": odds_1,
+                    "p2_best_odds": odds_2,
+                    "p1_best_bookie": best_book_by_player.get(p1),
+                    "p2_best_bookie": best_book_by_player.get(p2),
+                    "p1_implied_fair": fair_1,
+                    "p2_implied_fair": fair_2,
+                    "favorite": favorite,
+                    "best_odds": favorite_odds,
+                    "bookie_implied": favorite_implied,
+                }
+            )
+
+    upcoming = pd.DataFrame(rows)
+    if upcoming.empty:
+        _print("No upcoming events returned from Odds API")
+        upcoming.to_csv(settings.upcoming_path, index=False)
+        return upcoming
+
+    upcoming["commence_time"] = parse_date(upcoming["commence_time"])
+    upcoming = upcoming.sort_values("commence_time").reset_index(drop=True)
+    upcoming.to_csv(settings.upcoming_path, index=False)
+    _print(f"Saved upcoming odds: {len(upcoming)} rows -> {settings.upcoming_path}")
+    return upcoming
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Pull and refresh all data sources")
+    parser.add_argument("--skip-sackmann", action="store_true", help="Skip Sackmann repo pull/clone")
+    parser.add_argument("--skip-kaggle", action="store_true", help="Skip Kaggle download")
+    parser.add_argument("--skip-upcoming", action="store_true", help="Skip live upcoming odds pull")
+    parser.add_argument("--skip-tennis-data", action="store_true", help="Skip tennis-data.co.uk historical odds pull")
+    parser.add_argument("--year", type=int, default=None, help="Override tennis-data year")
+    parser.add_argument("--force-clone", action="store_true", help="Re-clone Sackmann repo")
+    args = parser.parse_args()
+
+    ensure_project_dirs()
+
+    if not args.skip_sackmann:
+        pull_sackmann(force_clone=args.force_clone)
+
+    if not args.skip_kaggle:
+        try:
+            kaggle_supplement()
+        except Exception as exc:  # noqa: BLE001
+            _print(f"Kaggle download skipped: {exc}")
+
+    if not args.skip_tennis_data:
+        try:
+            tennis_data_uk_odds(year=args.year)
+        except Exception as exc:  # noqa: BLE001
+            _print(f"Historical odds pull skipped: {exc}")
+
+    merge_historical()
+
+    if not args.skip_upcoming:
+        try:
+            scrape_upcoming_with_odds()
+        except Exception as exc:  # noqa: BLE001
+            _print(f"Upcoming odds pull skipped: {exc}")
+
+    _print("All available data pull steps completed")
+
+
+if __name__ == "__main__":
+    main()
