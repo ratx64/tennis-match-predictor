@@ -10,15 +10,26 @@ Turnkey ATP value-bet pipeline for VPS production:
 - bankroll logging, **unit paper ledger**, accuracy history, Streamlit dashboard
 - 24/7 systemd scheduler (morning + EOD), healthcheck cron, weekly paper ROI report
 
-### Predict / score vs paper
+### Score vs value / paper
 
 | Layer | Policy |
 |-------|--------|
-| **Score** | All upcoming matches with odds in the morning pull |
-| **Value / open bets** | Edge + model filters in `config` / `04_predict_value` |
-| **Paper unit ledger** | Flat 1u tracking on qualifying value bets — see [docs/PAPER_TRADE.md](docs/PAPER_TRADE.md) |
+| **Score** | All upcoming matches with book odds from the morning pull |
+| **Value / open bets** | Live filters in `config.py` (env-overridable) — **defaults below** |
+| **Paper unit ledger** | Flat **1u** on qualifying singles (`data/paper_ledger.csv`); primary ROI signal. Kelly bankroll is separate. See [docs/PAPER_TRADE.md](docs/PAPER_TRADE.md) |
 
-**Do not min-max stake/filters for real money** until paper has enough settled sample (order of ~100 bets / multi-week).
+**Current default value filters** (`config.py` / env):
+
+| Setting | Default | Env |
+|---------|---------|-----|
+| Model prob | **0.60 – 0.99** | `MIN_VALUE_PROB` / `MAX_VALUE_PROB` |
+| Min edge | **0.10** | `MIN_EDGE` |
+| Decimal odds | **1.40 – 2.50** | `MIN_BET_ODDS` / `MAX_BET_ODDS` |
+| Parlays | **off** | `ENABLE_PARLAYS=0` |
+| Kelly fraction | 0.10 | `KELLY_FRACTION` |
+| Paper unit | 1.0 | `PAPER_UNIT_STAKE` |
+
+These were tightened after residual/edge research; they are **paper-stage**, not proven optimal. Re-evaluate after ~100+ settled paper units.
 
 ## Quick Start
 
@@ -40,11 +51,26 @@ MORNING_RUN_TIME=06:30
 EOD_SETTLE_TIME=23:30
 SETTLE_DAYS_FROM=3
 
-# Storage backend (recommended for 24/7 VPS)
+# Storage (recommended on VPS)
 STORAGE_BACKEND=sqlite
 SQLITE_DB_PATH=data/moneyball.db
 
-# Optional scheduler controls (24/7 mode)
+# Value / paper filters (defaults match config.py)
+MIN_VALUE_PROB=0.60
+MAX_VALUE_PROB=0.99
+MIN_EDGE=0.10
+MIN_BET_ODDS=1.40
+MAX_BET_ODDS=2.50
+ENABLE_PARLAYS=0
+PAPER_UNIT_STAKE=1.0
+KELLY_FRACTION=0.10
+
+# Optional: Sackmann mirrors / TML overlay if upstream 404s
+# SACKMANN_REPO_URLS=https://github.com/JeffSackmann/tennis_atp.git,https://github.com/farhadGithub/tennis-atp-data.git
+# TML_RAW_BASE_URL=https://raw.githubusercontent.com/Tennismylife/TML-Database/master
+# TML_OVERLAY_YEARS=3
+
+# Scheduler (24/7)
 SCHEDULER_TIMEZONE=Europe/Helsinki
 SCHEDULER_POLL_SECONDS=20
 SCHEDULER_GRACE_MINUTES=240
@@ -55,12 +81,12 @@ SCHEDULER_STEP_RETRIES=2
 SCHEDULER_STEP_RETRY_DELAY_SECONDS=20
 SCHEDULER_STEP_TIMEOUT_SECONDS=5400
 
-# Monitoring thresholds (used by scripts/healthcheck.py)
+# Healthcheck thresholds
 MONITOR_DISK_PATH=.
 MONITOR_MIN_FREE_GB=2
 MONITOR_MIN_FREE_PCT=10
 
-# Telegram notifications
+# Telegram
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
 TELEGRAM_MESSAGE_THREAD_ID=
@@ -195,6 +221,15 @@ journalctl -u moneyball-tennis-scheduler -f
 ```
 
 This installer uses `run_scheduler_service.sh` (single process) and lets `systemd` handle restarts.
+
+Weekly paper ROI timer (optional, units in `deploy/systemd/`):
+
+```bash
+sudo cp deploy/systemd/moneyball-weekly-roi.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now moneyball-weekly-roi.timer
+# fires Mondays ~09:30; one-shot: systemctl start moneyball-weekly-roi.service
+```
 
 ### Windows (Scheduled Task)
 

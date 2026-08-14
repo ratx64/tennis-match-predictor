@@ -1,28 +1,29 @@
 # Tennis paper trade / accuracy tracking
 
-## Filters (tightened)
+## Filters (live defaults in `config.py`)
 
-After a full threshold sweep where **all** loose filters had negative flat ROI:
+Paper-stage value filters after residual/edge research. **Not final / not min-maxed** — re-evaluate after ~100+ settled unit bets.
 
-| Setting | Value |
-|---------|-------|
-| `min_value_prob` | **0.65** |
-| `max_value_prob` | 0.75 |
-| `min_edge` | **0.08** |
-| `min_bet_odds` / `max_bet_odds` | **1.40 – 2.50** |
-| `enable_parlays` | **false** |
-| `kelly_fraction` | 0.10 (smaller live stakes) |
-
-Override via env (`MIN_VALUE_PROB`, `MIN_EDGE`, `ENABLE_PARLAYS`, etc.).
+| Setting | Default | Env |
+|---------|---------|-----|
+| `min_value_prob` | **0.60** | `MIN_VALUE_PROB` |
+| `max_value_prob` | **0.99** | `MAX_VALUE_PROB` |
+| `min_edge` | **0.10** | `MIN_EDGE` |
+| `min_bet_odds` / `max_bet_odds` | **1.40 – 2.50** | `MIN_BET_ODDS` / `MAX_BET_ODDS` |
+| `enable_parlays` | **false** | `ENABLE_PARLAYS` |
+| `kelly_fraction` | 0.10 | `KELLY_FRACTION` |
+| `paper_unit_stake` | 1.0 | `PAPER_UNIT_STAKE` |
 
 ## Settlement
 
-1. Odds API scores (`daysFrom` ≈ 3) for recent events  
-2. **Historical** match to `master_matches` for older singles  
+1. Odds API scores (`daysFrom` ≈ `SETTLE_DAYS_FROM`, default 3) for recent events  
+2. **Historical** match to `master_matches` for older singles (`src/settle_historical.py`)  
 3. Expire stale unresolvable opens / parlays (void)
 
+Morning pipeline registers open bets **before** expire-open so bankroll is not wiped first.
+
 ```bash
-cd /opt/moneyball-tennis-bets
+cd /opt/moneyball-tennis-bets   # or your install path
 ./venv/bin/python src/settle_historical.py --apply-bankroll --expire-days 14
 ./venv/bin/python src/07_auto_settle.py --days-from 3
 ./venv/bin/python src/05_bankroll.py
@@ -30,72 +31,50 @@ cd /opt/moneyball-tennis-bets
 
 ## Ledgers
 
-- **Kelly bankroll** (`bankroll.csv`) — variable stake  
-- **Paper unit ledger** (`data/paper_ledger.csv`) — flat 1u singles; primary ROI signal  
+- **Kelly bankroll** (`bankroll.csv` / SQLite) — variable stake  
+- **Paper unit ledger** (`data/paper_ledger.csv`) — flat 1u singles; **primary ROI signal**
 
-## Report
+## Reports
 
 ```bash
 ./venv/bin/python scripts/accuracy_pnl_report.py
 ./venv/bin/python scripts/accuracy_pnl_report.py --json
+./venv/bin/python scripts/weekly_roi_report.py --print-only
 ```
 
-### Filter / calibration / ROI grid (edge research)
+### Filter / calibration / ROI grid
 
 ```bash
 # Uses data/backtest/backtest_predictions.csv (re-run 06_backtest.py if missing/stale)
 ./venv/bin/python scripts/filter_edge_report.py --calibrate
 # Outputs under data/backtest/filter_edge/
-#   calibration.csv  roi_grid.csv  segments_live_filter.csv  summary.json
 ```
 
-### Market-residual model (accuracy + beat the market)
+### Market-residual model path
 
-Training (`src/03_train.py`) now:
-- Adds `market_fair_p1` (de-vig book prior) as a feature
-- Fits **isotonic** calibration
-- Optionally blends with market (auto-tuned on holdout Brier)
-- Live scoring in `04_predict_value.py` applies the same path
+Training (`src/03_train.py`) can use market-fair features, isotonic calibration, and market blend. Live scoring in `04_predict_value.py` applies the same path when artifacts exist.
 
-Walk-forward on **odds-covered** history only:
 ```bash
 ./venv/bin/python scripts/market_residual_backtest.py
-# → data/backtest/market_residual_predictions.csv
 ./venv/bin/python scripts/simulate_paper.py \
   --predictions data/backtest/market_residual_predictions.csv \
   --preset live --label residual_live_filter
-./venv/bin/python scripts/filter_edge_report.py \
-  --predictions data/backtest/market_residual_predictions.csv --calibrate
 ```
 
-### Historical paper simulation (fast — past settled matches)
+### Historical paper simulation
 
 ```bash
-# Current live filter over full history
 ./venv/bin/python scripts/simulate_paper.py --preset live --label live_hist
-
-# Date window + custom gates
-./venv/bin/python scripts/simulate_paper.py \
-  --from 2024-01-01 --to 2026-08-01 \
-  --prob-min 0.70 --prob-max 0.80 --edge-min 0.04 \
-  --odds-min 1.4 --odds-max 2.5 --label probe_a
-
-# Outputs: data/backtest/paper_sims/<label>_ledger.csv
-#          data/backtest/paper_sims/<label>_equity.csv
-#          data/backtest/paper_sims/<label>_summary.json
+# Outputs: data/backtest/paper_sims/<label>_*.{csv,json}
 ```
 
-Weekly Telegram/email (timer Mon 09:30; refreshes filter report):
+## Weekly ROI timer
 
-```bash
-./venv/bin/python scripts/weekly_roi_report.py --print-only
-systemctl status moneyball-weekly-roi.timer
-```
+If installed: `moneyball-weekly-roi.timer` (Mondays ~09:30). Units: `deploy/systemd/moneyball-weekly-roi.{service,timer}`.
 
-## Success criteria
+## Success criteria (before real-money min-max)
 
-- ≥ **100** paper unit settled singles  
-- Paper ROI **> 0**  
-- Prefer grid cells with **roi_ci_lo > 0** on walk-forward  
-- Maintain for **4–8 weeks** before scaling stakes or paid distribution  
-
+- ≥ **100** settled paper unit bets  
+- Paper ROI ≥ 0 after juice on a held-out / recent window  
+- Multi-week calendar (not one tournament only)  
+- Then grid edge / prob / odds bands — do not retune weekly on n &lt; 50  
