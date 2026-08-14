@@ -6,7 +6,18 @@ __pycache__/
 .mypy_cache/
 .ipynb_checkpoints/
 .env
+.env.*
+!.env.example
 *.log
+*.pem
+*.key
+.db-credentials
+*credentials*
+kaggle.json
+.kaggle/
+*.bak
+*.bak-*
+*~
 
 # Large and generated data artifacts
 data/*.csv
@@ -23,8 +34,10 @@ backups/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+*.db
 
 # Runtime output
 logs/*
 !logs/.gitkeep
 data/backtest/
+data/paper_ledger.csv
