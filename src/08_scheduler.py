@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
 
 from config import settings
 from src.notifications import TelegramConfig, TelegramNotifier
+from src.prediction_tracking import format_prediction_feedback
 
 WEEKDAY_MAP = {
     "mon": 0,
@@ -521,6 +522,44 @@ def send_job_notification(
     notifier.send(message)
 
 
+def send_prediction_feedback_notifications(
+    notifier: TelegramNotifier,
+    cfg: RuntimeConfig,
+    state: SchedulerState,
+    now_local: datetime,
+) -> None:
+    if not notifier.enabled or cfg.telegram_notify_level == "off":
+        return
+
+    feedback_state = state.data.setdefault("prediction_feedback", {})
+    if not isinstance(feedback_state, dict):
+        feedback_state = {}
+        state.data["prediction_feedback"] = feedback_state
+
+    periods: list[tuple[str, str]] = []
+    iso_year, iso_week, _ = now_local.isocalendar()
+    weekly_key = f"{iso_year}-W{iso_week:02d}"
+    if now_local.weekday() == cfg.weekly_day and feedback_state.get("weekly_key") != weekly_key:
+        periods.append(("weekly", weekly_key))
+
+    monthly_key = now_local.strftime("%Y-%m")
+    if feedback_state.get("monthly_key") != monthly_key:
+        periods.append(("monthly", monthly_key))
+
+    changed = False
+    for period, key in periods:
+        message = format_prediction_feedback(period)
+        if not message:
+            continue
+        if notifier.send(message):
+            feedback_state[f"{period}_key"] = key
+            feedback_state[f"{period}_sent_at_utc"] = utc_now_iso()
+            changed = True
+
+    if changed:
+        state.save()
+
+
 def run_job(
     name: str,
     slot: datetime,
@@ -575,22 +614,55 @@ def run_job(
         error=error,
     )
 
+    if ok and name == "eod":
+        send_prediction_feedback_notifications(
+            notifier=notifier,
+            cfg=cfg,
+            state=state,
+            now_local=now_local,
+        )
 
-def run_once(mode: str, cfg: RuntimeConfig, logger: logging.Logger, tz) -> None:
+
+def run_once(
+    mode: str,
+    cfg: RuntimeConfig,
+    logger: logging.Logger,
+    tz,
+    notifier: TelegramNotifier,
+) -> None:
+    """Run pipeline(s) immediately and persist job results for healthcheck."""
     now_local = datetime.now(tz)
+    state = SchedulerState(cfg.state_file)
+    host_name = socket.gethostname()
+
+    def _run(name: str, fn: Callable[[RuntimeConfig, logging.Logger, datetime], bool]) -> bool:
+        # Mirror scheduled runs so heartbeat last_status updates for ops healthchecks.
+        run_job(
+            name=name,
+            slot=now_local.replace(second=0, microsecond=0),
+            fn=fn,
+            cfg=cfg,
+            logger=logger,
+            state=state,
+            now_local=now_local,
+            notifier=notifier,
+            host_name=host_name,
+        )
+        write_heartbeat(cfg.heartbeat_file, now_local, cfg, state, active_job=None)
+        job = state.data.get("jobs", {}).get(name, {})
+        return str(job.get("last_status") or "") == "success"
+
     if mode == "morning":
-        ok = morning_pipeline(cfg, logger, now_local)
-        if not ok:
+        if not _run("morning", morning_pipeline):
             raise RuntimeError("Morning run_once failed")
         return
     if mode == "eod":
-        ok = end_of_day_pipeline(cfg, logger, now_local)
-        if not ok:
+        if not _run("eod", end_of_day_pipeline):
             raise RuntimeError("EOD run_once failed")
         return
 
-    ok_morning = morning_pipeline(cfg, logger, now_local)
-    ok_eod = end_of_day_pipeline(cfg, logger, now_local)
+    ok_morning = _run("morning", morning_pipeline)
+    ok_eod = _run("eod", end_of_day_pipeline)
     if not (ok_morning and ok_eod):
         raise RuntimeError("Run-once 'both' failed")
 
@@ -666,7 +738,7 @@ def main() -> None:
 
     if args.run_once:
         logger.info("Running once mode=%s", args.run_once)
-        run_once(args.run_once, cfg, logger, tz)
+        run_once(args.run_once, cfg, logger, tz, notifier)
         return
 
     lock = SingleInstanceLock(cfg.lock_file)
@@ -730,5 +802,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 

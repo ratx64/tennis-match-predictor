@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from config import settings
+from src.prediction_tracking import append_prediction_history
 from src.utils import (
     calculate_kelly_stake,
     clean_player_name,
@@ -228,6 +229,11 @@ def generate_bets(
     min_stake: float,
     max_stake: float,
     parlay_min_edge: float,
+    *,
+    enable_parlays: bool = False,
+    min_odds: float = 1.40,
+    max_odds: float = 2.50,
+    paper_unit_stake: float = 1.0,
 ) -> pd.DataFrame:
     bets: list[dict[str, object]] = []
 
@@ -255,6 +261,8 @@ def generate_bets(
         if not (min_prob <= our_prob <= max_prob):
             continue
         if edge < min_edge:
+            continue
+        if not (min_odds <= odds <= max_odds):
             continue
 
         stake = calculate_kelly_stake(
@@ -285,6 +293,7 @@ def generate_bets(
                 "edge_pct": round(edge * 100.0, 2),
                 "odds": odds,
                 "stake": round(float(stake), 2),
+                "paper_stake_units": float(paper_unit_stake),
                 "type": "Single (Value)",
                 "p1_prob": round(p1_prob, 6),
                 "p2_prob": round(p2_prob, 6),
@@ -293,47 +302,60 @@ def generate_bets(
 
     result = pd.DataFrame(bets)
     if result.empty:
-        return pd.DataFrame(columns=BET_OUTPUT_COLUMNS)
+        cols = BET_OUTPUT_COLUMNS + ["paper_stake_units"]
+        return pd.DataFrame(columns=cols)
 
-    high_edge = result[result["edge_pct"] > (parlay_min_edge * 100.0)].sort_values("edge_pct", ascending=False)
-    if len(high_edge) >= 2:
-        legs = high_edge.head(2)
-        parlay_prob = float((legs.iloc[0]["our_prob"] / 100.0) * (legs.iloc[1]["our_prob"] / 100.0))
-        parlay_odds = float(legs.iloc[0]["odds"] * legs.iloc[1]["odds"])
-        parlay_stake = round(min(20.0, bankroll * 0.03), 2)
-
-        leg_names = " + ".join(legs["bet_on"].astype(str).tolist())
-        result = pd.concat(
-            [
-                result,
-                pd.DataFrame(
-                    [
-                        {
-                            "bet_id": f"{pd.Timestamp.now('UTC').strftime('%Y%m%d')}-parlay-2leg",
-                            "generated_at": pd.Timestamp.now('UTC').isoformat(),
-                            "event_id": "PARLAY",
-                            "sport_key": "multi",
-                            "commence_time": pd.NaT,
-                            "surface": "mixed",
-                            "match": f"PARLAY 2-leg: {leg_names}",
-                            "bet_on": "PARLAY",
-                            "opponent": "",
-                            "our_prob": round(parlay_prob * 100.0, 2),
-                            "bookie_implied": np.nan,
-                            "edge_pct": np.nan,
-                            "odds": round(parlay_odds, 3),
-                            "stake": parlay_stake,
-                            "type": "Multi",
-                            "p1_prob": np.nan,
-                            "p2_prob": np.nan,
-                        }
-                    ]
-                ),
-            ],
-            ignore_index=True,
+    if enable_parlays:
+        high_edge = result[result["edge_pct"] > (parlay_min_edge * 100.0)].sort_values(
+            "edge_pct", ascending=False
         )
+        if len(high_edge) >= 2:
+            legs = high_edge.head(2)
+            parlay_prob = float(
+                (legs.iloc[0]["our_prob"] / 100.0) * (legs.iloc[1]["our_prob"] / 100.0)
+            )
+            parlay_odds = float(legs.iloc[0]["odds"] * legs.iloc[1]["odds"])
+            parlay_stake = round(min(20.0, bankroll * 0.03), 2)
 
-    return result.reindex(columns=BET_OUTPUT_COLUMNS)
+            leg_names = " + ".join(legs["bet_on"].astype(str).tolist())
+            result = pd.concat(
+                [
+                    result,
+                    pd.DataFrame(
+                        [
+                            {
+                                "bet_id": f"{pd.Timestamp.now('UTC').strftime('%Y%m%d')}-parlay-2leg",
+                                "generated_at": pd.Timestamp.now("UTC").isoformat(),
+                                "event_id": "PARLAY",
+                                "sport_key": "multi",
+                                "commence_time": pd.NaT,
+                                "surface": "mixed",
+                                "match": f"PARLAY 2-leg: {leg_names}",
+                                "bet_on": "PARLAY",
+                                "opponent": "",
+                                "our_prob": round(parlay_prob * 100.0, 2),
+                                "bookie_implied": np.nan,
+                                "edge_pct": np.nan,
+                                "odds": round(parlay_odds, 3),
+                                "stake": parlay_stake,
+                                "paper_stake_units": float(paper_unit_stake),
+                                "type": "Multi",
+                                "p1_prob": np.nan,
+                                "p2_prob": np.nan,
+                            }
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+
+    out_cols = BET_OUTPUT_COLUMNS + (
+        ["paper_stake_units"] if "paper_stake_units" not in BET_OUTPUT_COLUMNS else []
+    )
+    for col in out_cols:
+        if col not in result.columns:
+            result[col] = np.nan
+    return result.reindex(columns=out_cols)
 
 
 def main() -> None:
@@ -350,6 +372,14 @@ def main() -> None:
     parser.add_argument("--kelly-fraction", type=float, default=settings.kelly_fraction)
     parser.add_argument("--min-stake", type=float, default=settings.min_stake)
     parser.add_argument("--max-stake", type=float, default=settings.max_stake)
+    parser.add_argument("--min-odds", type=float, default=settings.min_bet_odds)
+    parser.add_argument("--max-odds", type=float, default=settings.max_bet_odds)
+    parser.add_argument(
+        "--enable-parlays",
+        action="store_true",
+        default=settings.enable_parlays,
+        help="Enable 2-leg parlays (off by default — historically unprofitable)",
+    )
     args = parser.parse_args()
 
     artifact = load_artifact(Path(args.model))
@@ -366,17 +396,42 @@ def main() -> None:
     h2h_lookup = build_h2h_lookup(Path(args.master))
 
     scored = build_feature_rows(upcoming, state_df, h2h_lookup)
+
+    # Market fair P(p1) for residual/blend path
+    market_fair = []
+    for _, row in scored.iterrows():
+        a, b = remove_vig_two_way(row.get("p1_best_odds"), row.get("p2_best_odds"))
+        if np.isfinite(a) and np.isfinite(b) and a + b > 0:
+            market_fair.append(float(a))
+        else:
+            market_fair.append(0.5)
+    scored["market_fair_p1"] = market_fair
+
     for col in feature_columns:
         if col not in scored.columns:
-            scored[col] = 0.0
+            scored[col] = 0.5 if col == "market_fair_p1" else 0.0
 
     X = scored[feature_columns].to_numpy(dtype=float)
-    p1_probs = model.predict_proba(X)[:, 1]
+    raw = model.predict_proba(X)[:, 1]
+    iso = artifact.get("isotonic")
+    if iso is not None and artifact.get("use_isotonic", True):
+        try:
+            raw = np.clip(iso.predict(raw), 1e-6, 1 - 1e-6)
+        except Exception:  # noqa: BLE001
+            pass
+    blend_w = float(artifact.get("market_blend_weight", 0.0) or 0.0)
+    if artifact.get("use_market_blend", False) and blend_w > 0:
+        market = scored["market_fair_p1"].to_numpy(dtype=float)
+        p1_probs = np.clip((1.0 - blend_w) * raw + blend_w * market, 1e-6, 1 - 1e-6)
+    else:
+        p1_probs = raw
     scored["p1_win_prob"] = p1_probs
     scored["p2_win_prob"] = 1.0 - p1_probs
+    scored["model_prob_raw"] = raw
 
     scored_path = settings.data_dir / "upcoming_scored.csv"
     scored.to_csv(scored_path, index=False)
+    predictions_added = append_prediction_history(scored)
 
     bankroll = get_current_bankroll(settings.bankroll_path, fallback=settings.starting_bankroll)
     bets = generate_bets(
@@ -389,6 +444,10 @@ def main() -> None:
         min_stake=args.min_stake,
         max_stake=args.max_stake,
         parlay_min_edge=args.parlay_min_edge,
+        enable_parlays=bool(args.enable_parlays),
+        min_odds=args.min_odds,
+        max_odds=args.max_odds,
+        paper_unit_stake=settings.paper_unit_stake,
     )
 
     out_path = Path(args.out)
@@ -396,6 +455,7 @@ def main() -> None:
     bets.to_csv(out_path, index=False)
 
     _print(f"Scored matches: {len(scored)} -> {scored_path}")
+    _print(f"Prediction history added: {predictions_added} -> {settings.prediction_history_path}")
     _print(f"Value bets found: {len(bets)} -> {out_path}")
 
 

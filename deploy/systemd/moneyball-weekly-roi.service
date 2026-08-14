@@ -1,0 +1,19 @@
+[Unit]
+Description=Moneyball Tennis weekly paper ROI + filter report
+Documentation=file:///opt/moneyball-tennis-bets/docs/PAPER_TRADE.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/moneyball-tennis-bets
+EnvironmentFile=-/opt/moneyball-tennis-bets/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/opt/moneyball-tennis-bets/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Refresh filter grid + send digest (can take several minutes)
+ExecStart=/opt/moneyball-tennis-bets/venv/bin/python /opt/moneyball-tennis-bets/scripts/weekly_roi_report.py --refresh-filter-report
+SyslogIdentifier=moneyball-weekly-roi
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=1h

@@ -219,6 +219,66 @@ def settle_bets(bankroll_path: Path, settled_path: Path) -> None:
 
     _print(f"Settled bets appended: {len(new_rows)}")
     _print(f"Remaining open bets: {len(remaining_open)}")
+    append_paper_ledger(to_settle)
+
+
+def append_paper_ledger(settled_open_rows: pd.DataFrame) -> None:
+    """Flat unit paper P&L (1u default) for clean ROI independent of Kelly stakes."""
+    if settled_open_rows is None or settled_open_rows.empty:
+        return
+
+    path = settings.paper_ledger_path
+    existing = _load_csv(path)
+    existing_ids = set(existing.get("bet_id", pd.Series(dtype=str)).astype(str).tolist())
+
+    unit = float(settings.paper_unit_stake or 1.0)
+    rows: list[dict[str, object]] = []
+    for _, row in settled_open_rows.iterrows():
+        bet_id = str(row.get("bet_id", ""))
+        if not bet_id or bet_id in existing_ids:
+            continue
+        # Skip parlays in paper ledger
+        if str(row.get("event_id", "")) == "PARLAY":
+            continue
+        if "multi" in str(row.get("type", "")).lower():
+            continue
+
+        result = _normalize_result(row.get("result", ""))
+        if result not in {"win", "loss", "push"}:
+            continue
+        odds = float(pd.to_numeric(row.get("odds"), errors="coerce") or 0.0)
+        raw_paper = pd.to_numeric(row.get("paper_stake_units"), errors="coerce")
+        paper_stake = float(unit if pd.isna(raw_paper) or float(raw_paper) <= 0 else raw_paper)
+        if result == "win" and odds > 1:
+            pnl = paper_stake * (odds - 1.0)
+        elif result == "push":
+            pnl = 0.0
+        else:
+            pnl = -paper_stake
+
+        rows.append(
+            {
+                "settled_at": pd.Timestamp.now("UTC").isoformat(),
+                "bet_id": bet_id,
+                "bet_date": _derive_bet_date(row),
+                "match": row.get("match", ""),
+                "bet_on": row.get("bet_on", ""),
+                "odds": odds,
+                "our_prob": row.get("our_prob", ""),
+                "edge_pct": row.get("edge_pct", ""),
+                "result": result,
+                "paper_stake_units": paper_stake,
+                "paper_pnl_units": round(pnl, 4),
+                "source": "paper_unit",
+            }
+        )
+
+    if not rows:
+        return
+    out = pd.concat([existing, pd.DataFrame(rows)], ignore_index=True) if not existing.empty else pd.DataFrame(rows)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(path, index=False)
+    _print(f"Paper ledger appended: +{len(rows)} -> {path}")
 
 
 def write_summary(bankroll_path: Path) -> None:

@@ -13,6 +13,7 @@ TABLE_MAP = {
     "settled_bets": "settled_bets",
     "bankroll_summary": "bankroll_summary",
     "daily_accuracy": "daily_accuracy",
+    "prediction_history": "prediction_history",
 }
 
 CSV_SEED_MAP = {
@@ -21,6 +22,7 @@ CSV_SEED_MAP = {
     TABLE_MAP["settled_bets"]: settings.settled_bets_path,
     TABLE_MAP["bankroll_summary"]: settings.data_dir / "bankroll_summary.csv",
     TABLE_MAP["daily_accuracy"]: settings.daily_accuracy_path,
+    TABLE_MAP["prediction_history"]: settings.prediction_history_path,
 }
 
 

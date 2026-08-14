@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from config import settings
+from src.prediction_tracking import pending_prediction_sport_keys, settle_prediction_history
 from src.storage import TABLE_MAP, bootstrap_sqlite_from_csv, export_csv, read_frame, use_sqlite_storage, write_frame
 from src.utils import clean_player_name
 
@@ -118,24 +119,11 @@ def _fetch_scores_for_sport(sport_key: str, days_from: int) -> list[dict[str, ob
     return payload if isinstance(payload, list) else []
 
 
-def auto_build_settled(open_bets_path: Path, days_from: int = settings.settle_days_from) -> pd.DataFrame:
-    open_bets = _load_dataset(open_bets_path, "open_bets")
-    if open_bets.empty:
-        _print("No open bets found")
-        return pd.DataFrame()
-
-    active = open_bets.copy()
-    if "status" in active.columns:
-        active = active[active["status"].astype(str).str.lower().eq("open")]
-
-    active = active[active.get("event_id", pd.Series(dtype=str)).astype(str).ne("PARLAY")]
-    active = active.dropna(subset=["event_id", "sport_key", "bet_id", "bet_on"])
-    if active.empty:
-        _print("No settle-eligible open bets found (non-parlay)")
-        return pd.DataFrame()
-
+def _build_event_map(sport_keys: set[str], days_from: int) -> dict[str, tuple[bool, str | None]]:
     event_map: dict[str, tuple[bool, str | None]] = {}
-    for sport_key in sorted(active["sport_key"].astype(str).unique()):
+    for sport_key in sorted(sport_keys):
+        if not sport_key or sport_key == "multi":
+            continue
         try:
             events = _fetch_scores_for_sport(sport_key, days_from=days_from)
         except Exception as exc:  # noqa: BLE001
@@ -151,6 +139,33 @@ def auto_build_settled(open_bets_path: Path, days_from: int = settings.settle_da
             completed = bool(event.get("completed", False))
             winner = _winner_from_event(event)
             event_map[event_id] = (completed, winner)
+
+    return event_map
+
+
+def auto_build_settled(
+    open_bets_path: Path,
+    days_from: int = settings.settle_days_from,
+    event_map: dict[str, tuple[bool, str | None]] | None = None,
+) -> pd.DataFrame:
+    open_bets = _load_dataset(open_bets_path, "open_bets")
+    if open_bets.empty:
+        _print("No open bets found")
+        return pd.DataFrame()
+
+    active = open_bets.copy()
+    if "status" in active.columns:
+        active = active[active["status"].astype(str).str.lower().eq("open")]
+
+    active = active[active.get("event_id", pd.Series(dtype=str)).astype(str).ne("PARLAY")]
+    active = active.dropna(subset=["event_id", "sport_key", "bet_id", "bet_on"])
+    if active.empty:
+        _print("No settle-eligible open bets found (non-parlay)")
+        return pd.DataFrame()
+
+    if event_map is None:
+        sport_keys = set(active["sport_key"].astype(str).unique())
+        event_map = _build_event_map(sport_keys, days_from=days_from)
 
     if not event_map:
         _print("No scored events returned from API")
@@ -228,7 +243,46 @@ def main() -> None:
     open_bets_path = Path(args.open_bets)
     settled_path = Path(args.settled)
 
-    resolved = auto_build_settled(open_bets_path, days_from=args.days_from)
+    open_bets = _load_dataset(open_bets_path, "open_bets")
+    sport_keys: set[str] = set()
+    if not open_bets.empty and "sport_key" in open_bets.columns:
+        active = open_bets.copy()
+        if "status" in active.columns:
+            active = active[active["status"].astype(str).str.lower().eq("open")]
+        if "event_id" in active.columns:
+            active = active[active["event_id"].astype(str).ne("PARLAY")]
+        sport_keys.update(active.get("sport_key", pd.Series(dtype=str)).dropna().astype(str).tolist())
+    sport_keys.update(pending_prediction_sport_keys())
+
+    event_map = _build_event_map(sport_keys, days_from=args.days_from) if sport_keys else {}
+    prediction_resolved = settle_prediction_history(event_map)
+    if prediction_resolved:
+        _print(f"Prediction history resolved: {prediction_resolved} -> {settings.prediction_history_path}")
+
+    resolved = auto_build_settled(open_bets_path, days_from=args.days_from, event_map=event_map)
+
+    # Odds API only covers ~3 days; fill older singles from master_matches.
+    try:
+        from src.settle_historical import (
+            _load_master_index,
+            resolve_open_bets_from_master,
+        )
+
+        open_now = _load_dataset(open_bets_path, "open_bets")
+        master = _load_master_index(settings.master_matches_path)
+        hist = resolve_open_bets_from_master(open_now, master, day_window=2)
+        if not hist.empty:
+            _print(f"Historical master matches resolved candidates: {len(hist)}")
+            if resolved.empty:
+                resolved = hist
+            else:
+                resolved = (
+                    pd.concat([resolved, hist], ignore_index=True)
+                    .drop_duplicates(subset=["bet_id"], keep="first")
+                )
+    except Exception as exc:  # noqa: BLE001
+        _print(f"Historical settle skipped: {_safe_error_message(exc)}")
+
     if resolved.empty:
         return
 

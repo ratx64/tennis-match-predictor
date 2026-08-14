@@ -1,13 +1,24 @@
 # Moneyball Tennis BetBot v2.0
 
-Turnkey pipeline for:
+Turnkey ATP value-bet pipeline for VPS production:
 
-- historical ATP match ingestion (Sackmann + optional Kaggle)
-- historical odds merge (tennis-data.co.uk)
+- historical match ingestion (Jeff Sackmann tennis_atp, multi-remote fallback + optional TennisMyLife overlays + optional Kaggle)
+- historical odds merge (tennis-data.co.uk; pull failures are non-fatal when local CSVs exist)
 - feature engineering (surface Elo + rolling form + H2H/fatigue)
-- weekly probability model training
-- daily value-bet filtering against live bookie odds
-- bankroll logging + Streamlit dashboard
+- weekly probability model training (optional **market-residual** target for value-oriented fit)
+- daily value-bet filtering against live bookie odds + isotonic / blend options
+- bankroll logging, **unit paper ledger**, accuracy history, Streamlit dashboard
+- 24/7 systemd scheduler (morning + EOD), healthcheck cron, weekly paper ROI report
+
+### Predict / score vs paper
+
+| Layer | Policy |
+|-------|--------|
+| **Score** | All upcoming matches with odds in the morning pull |
+| **Value / open bets** | Edge + model filters in `config` / `04_predict_value` |
+| **Paper unit ledger** | Flat 1u tracking on qualifying value bets — see [docs/PAPER_TRADE.md](docs/PAPER_TRADE.md) |
+
+**Do not min-max stake/filters for real money** until paper has enough settled sample (order of ~100 bets / multi-week).
 
 ## Quick Start
 
@@ -144,6 +155,8 @@ Scheduler supports these Telegram modes:
 - `TELEGRAM_NOTIFY_LEVEL=jobs`: startup + success/failure for all jobs.
 - `TELEGRAM_NOTIFY_LEVEL=morning_digest`: morning success digest + all failures (no startup/eod success noise).
 
+When Telegram is enabled, the scheduler also sends weekly and monthly prediction feedback with the percentage of resolved predictions that were correct.
+
 Setup:
 
 1. Create a bot with `@BotFather` and copy the bot token.
@@ -256,15 +269,15 @@ Manual split-run helpers:
 
 ## Settlement Workflow
 
-1. `src/04_predict_value.py` writes `todays_bets.csv`.
-2. `src/05_bankroll.py` registers those bets into the `open_bets` store (SQLite when `STORAGE_BACKEND=sqlite`, with CSV snapshot export to `data/open_bets.csv`).
+1. `src/04_predict_value.py` writes `todays_bets.csv` (value filters + optional paper unit fields).
+2. `src/05_bankroll.py` registers those bets into the `open_bets` store (SQLite when `STORAGE_BACKEND=sqlite`, with CSV snapshot export to `data/open_bets.csv`). Morning bankroll step runs **before** expire-open so open bets are not wiped first.
 3. Auto-settle completed matches from The Odds API scores endpoint:
 
 ```bash
 python src/07_auto_settle.py --days-from 2
 ```
 
-4. Apply settlement + refresh summaries:
+4. Apply settlement + refresh summaries (also appends **paper unit** P&amp;L when configured):
 
 ```bash
 python src/05_bankroll.py
@@ -272,16 +285,39 @@ python src/05_bankroll.py
 
 Bankroll ledger/state is persisted in `data/moneyball.db` when SQLite mode is enabled (plus CSV snapshots such as `bankroll.csv` and `data/daily_accuracy.csv` for easy inspection).
 Daily accuracy tracking is saved to `data/daily_accuracy.csv`.
+Prediction history is saved to `data/prediction_history.csv` and includes every scored match, the predicted winner, and the resolved correct/incorrect outcome once scores are available.
+Unit paper ledger: `data/paper_ledger.csv`.
+
+### Paper / edge tooling
+
+```bash
+python scripts/accuracy_pnl_report.py
+python scripts/filter_edge_report.py
+python scripts/weekly_roi_report.py --print-only
+python scripts/simulate_paper.py
+python scripts/market_residual_backtest.py
+python src/settle_historical.py   # optional historical settle / backlog
+```
+
+Weekly ROI systemd timer (if installed): `moneyball-weekly-roi.timer` (Mondays).
+
+### Data pull resilience
+
+- Sackmann `tennis_atp` is pulled via configurable git remotes / mirrors (GitHub path changes have 404’d before).
+- Optional TennisMyLife (or similar) CSV overlays can fill gaps.
+- tennis-data.co.uk workbook timeouts are logged and skipped when local history exists so the morning job still completes.
 
 ## Files
 
-- `src/01_data_pull.py`: data ingestion and merge
+- `src/01_data_pull.py`: data ingestion and merge (resilient Sackmann + odds)
 - `src/02_features.py`: feature generation + player state
-- `src/03_train.py`: model training/calibration
-- `src/04_predict_value.py`: upcoming scoring + value selection + staking
-- `src/05_bankroll.py`: open/settled bet and bankroll management
+- `src/03_train.py`: model training/calibration (optional market-residual target)
+- `src/04_predict_value.py`: upcoming scoring + value selection + staking + paper fields
+- `src/05_bankroll.py`: open/settled bet and bankroll management + paper unit settle
 - `src/06_backtest.py`: walk-forward backtest and calibration artifacts
 - `src/07_auto_settle.py`: end-of-day auto result resolution from Odds API scores
+- `src/settle_historical.py`: historical / backlog settlement helper
+- `src/prediction_tracking.py`: prediction history helpers
 - `src/storage.py`: SQLite storage adapter and CSV bootstrap/snapshot helpers
 - `src/08_scheduler.py`: resilient 24/7 scheduler (daily pipelines + weekly controls + Telegram)
 - `src/notifications.py`: Telegram notifier utility
@@ -293,7 +329,9 @@ Daily accuracy tracking is saved to `data/daily_accuracy.csv`.
 - `scripts/healthcheck.py`: scheduler heartbeat/job-status health probe
 - `scripts/backup.sh`: tar+checksum backup with retention pruning
 - `scripts/install_ops_cron.sh`: idempotent cron installer for healthcheck + backup
+- `scripts/accuracy_pnl_report.py` / `filter_edge_report.py` / `weekly_roi_report.py` / `simulate_paper.py`
 - `docs/DEPLOY_CHECKLIST.md`: Ubuntu VPS go-live checklist
+- `docs/PAPER_TRADE.md`: paper trade policy and success criteria
 - `dashboard.py`: Streamlit UI
 - `backtest.ipynb`: walk-forward ROI starter notebook
 

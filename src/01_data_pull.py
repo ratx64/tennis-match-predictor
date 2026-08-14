@@ -43,32 +43,190 @@ def _pick_cols(columns: Iterable[str], suffix: str) -> list[str]:
     return selected
 
 
-def pull_sackmann(force_clone: bool = False) -> None:
-    """Clone/pull Jeff Sackmann ATP repository."""
-    local = settings.sackmann_local_dir
-    local.parent.mkdir(parents=True, exist_ok=True)
+def _sackmann_candidate_urls() -> list[str]:
+    urls: list[str] = []
+    for url in (settings.sackmann_repo_url, *settings.sackmann_repo_urls):
+        cleaned = str(url or "").strip()
+        if cleaned and cleaned not in urls:
+            urls.append(cleaned)
+    return urls
 
-    if force_clone and local.exists():
-        shutil.rmtree(local)
 
-    if not local.exists() or not any(local.iterdir()):
-        _print(f"Cloning Sackmann repo -> {local}")
-        try:
-            from git import Repo
+def _local_atp_match_files(local: Path | None = None) -> list[Path]:
+    root = local or settings.sackmann_local_dir
+    if not root.exists():
+        return []
+    # Prefer flat layout; also accept nested mirrors (e.g. data/raw/atp_matches_*.csv).
+    files = sorted(root.glob("atp_matches_*.csv"))
+    if files:
+        return files
+    return sorted(root.rglob("atp_matches_*.csv"))
 
-            Repo.clone_from(settings.sackmann_repo_url, local)
-        except Exception:
-            subprocess.run(["git", "clone", settings.sackmann_repo_url, str(local)], check=True)
-        return
 
-    _print("Pulling latest Sackmann data")
+def _flatten_nested_atp_csvs(local: Path) -> int:
+    """If mirror stores CSVs under nested dirs, copy missing files to repo root."""
+    copied = 0
+    for path in sorted(local.rglob("atp_matches_*.csv")):
+        if path.parent == local:
+            continue
+        dest = local / path.name
+        if dest.exists() and dest.stat().st_mtime >= path.stat().st_mtime:
+            continue
+        shutil.copy2(path, dest)
+        copied += 1
+    return copied
+
+
+def _git_set_origin(local: Path, url: str) -> None:
     try:
         from git import Repo
 
         repo = Repo(local)
-        repo.remotes.origin.pull()
+        if "origin" in [r.name for r in repo.remotes]:
+            repo.remotes.origin.set_url(url)
+        else:
+            repo.create_remote("origin", url)
+        return
     except Exception:
-        subprocess.run(["git", "-C", str(local), "pull"], check=True)
+        pass
+    subprocess.run(["git", "-C", str(local), "remote", "set-url", "origin", url], check=False)
+    # set-url fails if origin missing; add as fallback
+    result = subprocess.run(
+        ["git", "-C", str(local), "remote"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if "origin" not in (result.stdout or ""):
+        subprocess.run(["git", "-C", str(local), "remote", "add", "origin", url], check=False)
+
+
+def _git_pull(local: Path) -> None:
+    try:
+        from git import Repo
+
+        Repo(local).remotes.origin.pull()
+        return
+    except Exception:
+        subprocess.run(["git", "-C", str(local), "pull", "--ff-only"], check=True)
+
+
+def _git_clone(url: str, local: Path) -> None:
+    try:
+        from git import Repo
+
+        Repo.clone_from(url, local)
+        return
+    except Exception:
+        subprocess.run(["git", "clone", "--depth", "1", url, str(local)], check=True)
+
+
+def _sync_tml_year_overlays() -> int:
+    """
+    Download recent year CSVs from TennisMyLife (live Sackmann-compatible data).
+
+    Jeff Sackmann's tennis_atp repo is gone from GitHub; TML keeps yearly files
+    updated. We write them as atp_matches_YYYY.csv next to historical files.
+    """
+    base = settings.tml_raw_base_url
+    if not base:
+        return 0
+
+    local = settings.sackmann_local_dir
+    local.mkdir(parents=True, exist_ok=True)
+    current_year = int(pd.Timestamp.now("UTC").year)
+    years = range(current_year - max(0, settings.tml_overlay_years - 1), current_year + 1)
+    updated = 0
+
+    for year in years:
+        url = f"{base}/{year}.csv"
+        dest = local / f"atp_matches_{year}.csv"
+        try:
+            _print(f"Overlay TML year {year}: {url}")
+            response = requests.get(url, timeout=60)
+            if response.status_code == 404:
+                _print(f"TML year {year} not published yet (404)")
+                continue
+            response.raise_for_status()
+            text = response.text
+            if "tourney_date" not in text.splitlines()[0]:
+                raise RuntimeError(f"Unexpected TML header for {year}")
+            dest.write_text(text, encoding="utf-8")
+            updated += 1
+        except Exception as exc:  # noqa: BLE001
+            _print(f"TML overlay skipped for {year}: {exc}")
+
+    return updated
+
+
+def pull_sackmann(force_clone: bool = False) -> None:
+    """
+    Refresh ATP match CSVs used by the model.
+
+    Strategy:
+      1) git clone/pull from candidate Sackmann-format remotes
+      2) flatten nested mirror layouts
+      3) overlay recent years from TennisMyLife raw CSVs
+      4) if network fails but local CSVs exist, continue (non-fatal)
+    """
+    local = settings.sackmann_local_dir
+    local.parent.mkdir(parents=True, exist_ok=True)
+    candidates = _sackmann_candidate_urls()
+    had_local = bool(_local_atp_match_files(local))
+
+    if force_clone and local.exists():
+        shutil.rmtree(local)
+        had_local = False
+
+    git_ok = False
+    last_error: Exception | None = None
+
+    if not local.exists() or not any(local.iterdir()):
+        for url in candidates:
+            try:
+                _print(f"Cloning ATP data repo -> {local} ({url})")
+                _git_clone(url, local)
+                git_ok = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                _print(f"Clone failed for {url}: {exc}")
+                if local.exists():
+                    shutil.rmtree(local, ignore_errors=True)
+    else:
+        for url in candidates:
+            try:
+                _print(f"Pulling latest ATP data ({url})")
+                _git_set_origin(local, url)
+                _git_pull(local)
+                git_ok = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                _print(f"Pull failed for {url}: {exc}")
+
+    if local.exists():
+        copied = _flatten_nested_atp_csvs(local)
+        if copied:
+            _print(f"Flattened {copied} nested atp_matches_*.csv file(s) to {local}")
+
+    overlay_n = _sync_tml_year_overlays()
+    if overlay_n:
+        _print(f"Applied {overlay_n} TML year overlay(s)")
+
+    files = _local_atp_match_files(local)
+    if files:
+        _print(f"ATP match files ready: {len(files)} (git_ok={git_ok})")
+        return
+
+    if had_local:
+        _print(f"WARNING: refresh failed but previous local CSVs remain usable ({last_error})")
+        return
+
+    raise RuntimeError(
+        "No ATP match CSVs available after clone/pull/overlay attempts. "
+        f"Last error: {last_error}"
+    )
 
 
 def kaggle_supplement() -> None:
@@ -179,7 +337,7 @@ def _parse_sackmann_dates(series: pd.Series) -> pd.Series:
 
 
 def _load_sackmann_matches() -> pd.DataFrame:
-    files = sorted(settings.sackmann_local_dir.glob("atp_matches_*.csv"))
+    files = _local_atp_match_files()
     if not files:
         return pd.DataFrame()
 

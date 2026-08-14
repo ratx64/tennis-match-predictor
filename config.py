@@ -16,8 +16,32 @@ class Settings:
     models_dir: Path = project_root / "models"
     src_dir: Path = project_root / "src"
 
-    sackmann_repo_url: str = "https://github.com/JeffSackmann/tennis_atp.git"
+    # Upstream tennis_atp was removed from GitHub (404). Keep the original URL
+    # first for recovery if it returns, then known Sackmann-format mirrors.
+    sackmann_repo_url: str = os.getenv(
+        "SACKMANN_REPO_URL",
+        "https://github.com/JeffSackmann/tennis_atp.git",
+    ).strip()
+    sackmann_repo_urls: tuple[str, ...] = tuple(
+        u.strip()
+        for u in os.getenv(
+            "SACKMANN_REPO_URLS",
+            ",".join(
+                [
+                    "https://github.com/JeffSackmann/tennis_atp.git",
+                    "https://github.com/farhadGithub/tennis-atp-data.git",
+                ]
+            ),
+        ).split(",")
+        if u.strip()
+    )
     sackmann_local_dir: Path = data_dir / "tennis_atp"
+    # Live-updated ATP match CSVs (Sackmann-compatible schema, minor extras).
+    tml_raw_base_url: str = os.getenv(
+        "TML_RAW_BASE_URL",
+        "https://raw.githubusercontent.com/Tennismylife/TML-Database/master",
+    ).strip().rstrip("/")
+    tml_overlay_years: int = int(os.getenv("TML_OVERLAY_YEARS", "3"))
     kaggle_dataset: str = "dissfya/atp-tennis-2000-2023daily-pull"
     kaggle_download_dir: Path = data_dir / "kaggle_download"
 
@@ -31,6 +55,7 @@ class Settings:
     open_bets_path: Path = data_dir / "open_bets.csv"
     settled_bets_path: Path = data_dir / "settled_bets.csv"
     daily_accuracy_path: Path = data_dir / "daily_accuracy.csv"
+    prediction_history_path: Path = data_dir / "prediction_history.csv"
     sqlite_path: Path = project_root / os.getenv("SQLITE_DB_PATH", "data/moneyball.db")
 
     model_artifact_path: Path = models_dir / "xgboost_model.joblib"
@@ -43,13 +68,28 @@ class Settings:
     odds_regions: str = "eu,us"
     odds_markets: str = "h2h"
 
-    min_value_prob: float = 0.60
-    max_value_prob: float = 0.75
-    min_edge: float = 0.04
-    parlay_min_edge: float = 0.06
-    kelly_fraction: float = 0.25
-    min_stake: float = 5.0
-    max_stake: float = 100.0
+    # Tightened after full-threshold backtest: every prior filter had negative flat ROI.
+    # Paper-trade with these constraints; re-evaluate after 100+ settled unit bets.
+    # Tuned after market-residual walk-forward (odds-only history):
+    # cells with edge>=0.10 showed positive flat ROI CI (small n — still paper).
+    min_value_prob: float = float(os.getenv("MIN_VALUE_PROB", "0.60"))
+    max_value_prob: float = float(os.getenv("MAX_VALUE_PROB", "0.99"))
+    min_edge: float = float(os.getenv("MIN_EDGE", "0.10"))
+    parlay_min_edge: float = float(os.getenv("PARLAY_MIN_EDGE", "0.12"))
+    enable_parlays: bool = os.getenv("ENABLE_PARLAYS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    max_bet_odds: float = float(os.getenv("MAX_BET_ODDS", "2.50"))
+    min_bet_odds: float = float(os.getenv("MIN_BET_ODDS", "1.40"))
+    # Flat 1-unit paper ledger (independent of Kelly bankroll) for clean ROI.
+    paper_unit_stake: float = float(os.getenv("PAPER_UNIT_STAKE", "1.0"))
+    paper_ledger_path: Path = data_dir / os.getenv("PAPER_LEDGER_FILE", "paper_ledger.csv")
+    kelly_fraction: float = float(os.getenv("KELLY_FRACTION", "0.10"))
+    min_stake: float = float(os.getenv("MIN_STAKE", "5.0"))
+    max_stake: float = float(os.getenv("MAX_STAKE", "25.0"))
 
     starting_bankroll: float = float(os.getenv("STARTING_BANKROLL", "100"))
     morning_run_time: str = os.getenv("MORNING_RUN_TIME", "06:30")
