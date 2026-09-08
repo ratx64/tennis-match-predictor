@@ -74,22 +74,44 @@ def build_report() -> tuple[str, dict]:
         except Exception:
             filter_summary = {}
 
-    if not paper.empty and "paper_pnl_units" in paper.columns:
-        n = len(paper)
-        wr = float(paper["result"].eq("win").mean()) if "result" in paper.columns else None
-        staked = float(pd.to_numeric(paper["paper_stake_units"], errors="coerce").fillna(1).sum())
-        pnl = float(pd.to_numeric(paper["paper_pnl_units"], errors="coerce").fillna(0).sum())
+    def _paper_window(df: pd.DataFrame, days: int | None) -> dict:
+        if df.empty or "paper_pnl_units" not in df.columns:
+            return {"n": 0, "win_rate": None, "units_staked": 0.0, "units_pnl": 0.0, "roi": None}
+        slice_df = df
+        if days is not None and "settled_at" in df.columns:
+            ts = pd.to_datetime(df["settled_at"], errors="coerce", utc=True)
+            cut = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=int(days))
+            slice_df = df[ts >= cut]
+        if slice_df.empty:
+            return {"n": 0, "win_rate": None, "units_staked": 0.0, "units_pnl": 0.0, "roi": None}
+        n = len(slice_df)
+        wr = (
+            float(slice_df["result"].eq("win").mean())
+            if "result" in slice_df.columns
+            else None
+        )
+        staked = float(
+            pd.to_numeric(slice_df.get("paper_stake_units", 1), errors="coerce")
+            .fillna(1)
+            .sum()
+        )
+        pnl = float(pd.to_numeric(slice_df["paper_pnl_units"], errors="coerce").fillna(0).sum())
         roi = pnl / staked if staked else 0.0
-        paper_stats = {
+        return {
             "n": n,
             "win_rate": round(wr, 4) if wr is not None else None,
             "units_staked": round(staked, 2),
             "units_pnl": round(pnl, 2),
             "roi": round(roi, 4),
         }
-    else:
-        paper_stats = {"n": 0, "win_rate": None, "units_staked": 0, "units_pnl": 0, "roi": None}
 
+    paper_stats = _paper_window(paper, None)
+    paper_windows = {
+        "7d": _paper_window(paper, 7),
+        "14d": _paper_window(paper, 14),
+        "30d": _paper_window(paper, 30),
+        "all": paper_stats,
+    }
     settled = (
         bankroll[bankroll["result"].isin(["win", "loss", "push"])]
         if not bankroll.empty
@@ -130,12 +152,19 @@ def build_report() -> tuple[str, dict]:
             "enable_parlays": settings.enable_parlays,
         },
         "paper": paper_stats,
+        "paper_windows": paper_windows,
         "kelly": kelly,
         "open_bets": open_n,
         "backtest_live_filter": live,
         "backtest_best_cell": best,
         "calibration_overconfidence": cal_gap,
     }
+
+    def _fmt_paper(label: str, s: dict) -> str:
+        return (
+            f"  {label:5s} n={s['n']} wr={s['win_rate']} "
+            f"pnl={s['units_pnl']}u roi={s['roi']}"
+        )
 
     lines = [
         "Tennis weekly paper ROI",
@@ -146,8 +175,11 @@ def build_report() -> tuple[str, dict]:
         f"edge≥{settings.min_edge:.2f} odds[{settings.min_bet_odds:.2f}-{settings.max_bet_odds:.2f}] "
         f"parlays={'on' if settings.enable_parlays else 'off'}",
         "",
-        f"Paper 1u: n={paper_stats['n']} wr={paper_stats['win_rate']} "
-        f"pnl={paper_stats['units_pnl']}u roi={paper_stats['roi']}",
+        "Paper 1u (lifetime vs rolling):",
+        _fmt_paper("all", paper_windows["all"]),
+        _fmt_paper("30d", paper_windows["30d"]),
+        _fmt_paper("14d", paper_windows["14d"]),
+        _fmt_paper("7d", paper_windows["7d"]),
         f"Kelly: n={kelly['n']} wr={kelly['wr']} pnl={kelly['pnl']} roi={kelly['roi']}",
         f"Open bets remaining: {open_n}",
     ]

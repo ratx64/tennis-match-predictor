@@ -105,7 +105,8 @@ def _fetch_scores_for_sport(sport_key: str, days_from: int) -> list[dict[str, ob
     url = f"{settings.odds_api_base}/sports/{sport_key}/scores/"
     params = {
         "apiKey": settings.odds_api_key,
-        "daysFrom": max(1, int(days_from)),
+        # The Odds API scores endpoint rejects daysFrom > 3 (HTTP 422).
+        "daysFrom": max(1, min(int(days_from), 3)),
         "dateFormat": "iso",
     }
 

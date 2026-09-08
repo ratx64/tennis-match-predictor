@@ -122,6 +122,55 @@ def register_today_bets(todays_bets_path: Path) -> None:
         _print("No new bets to register")
         return
 
+    # Do not re-open the same match/side that is already open (daily re-score
+    # otherwise stacks duplicates: Vallejo/Monfils x4, etc.).
+    if not open_bets.empty and {"match", "bet_on"}.issubset(open_bets.columns):
+        existing_keys = {
+            (
+                str(m).strip().lower(),
+                str(b).strip().lower(),
+            )
+            for m, b in zip(
+                open_bets["match"].astype(str),
+                open_bets["bet_on"].astype(str),
+                strict=False,
+            )
+        }
+        before = len(add)
+        key = add.apply(
+            lambda r: (str(r.get("match", "")).strip().lower(), str(r.get("bet_on", "")).strip().lower()),
+            axis=1,
+        )
+        add = add[~key.isin(existing_keys)].copy()
+        skipped = before - len(add)
+        if skipped:
+            _print(f"Skipped {skipped} todays_bets already open (match+bet_on dedupe)")
+
+    # Skip kickoffs already in the past (re-running bankroll must not revive them).
+    # commence_time is naive — interpret as scheduler local TZ (Europe/Helsinki).
+    if "commence_time" in add.columns and not add.empty:
+        now = pd.Timestamp.now("UTC")
+        commence = pd.to_datetime(add["commence_time"], errors="coerce")
+        try:
+            commence = commence.dt.tz_localize(
+                settings.scheduler_timezone
+                if settings.scheduler_timezone not in {"", "local"}
+                else "Europe/Helsinki",
+                ambiguous="NaT",
+                nonexistent="NaT",
+            )
+        except (TypeError, AttributeError, ValueError):
+            commence = pd.to_datetime(add["commence_time"], errors="coerce", utc=True)
+        before = len(add)
+        add = add[~(commence.notna() & (commence < now - pd.Timedelta(hours=1)))].copy()
+        skipped = before - len(add)
+        if skipped:
+            _print(f"Skipped {skipped} todays_bets with commence_time already past")
+
+    if add.empty:
+        _print("No new bets to register")
+        return
+
     add["status"] = "open"
     add["registered_at"] = pd.Timestamp.now("UTC").isoformat()
     add["bet_date"] = add.apply(_derive_bet_date, axis=1)

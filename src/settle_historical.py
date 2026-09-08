@@ -217,7 +217,8 @@ def append_settled(resolved: pd.DataFrame, settled_path: Path) -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Historical open-bet settlement from master_matches")
     parser.add_argument("--day-window", type=int, default=2)
-    parser.add_argument("--expire-days", type=int, default=14)
+    # 5 days keeps current/recent slate but clears stuck opens the API never resolved.
+    parser.add_argument("--expire-days", type=int, default=5)
     parser.add_argument("--no-expire", action="store_true")
     parser.add_argument("--apply-bankroll", action="store_true", help="Also run 05_bankroll settle")
     args = parser.parse_args()

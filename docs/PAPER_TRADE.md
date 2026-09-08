@@ -16,9 +16,9 @@ Paper-stage value filters after residual/edge research. **Not final / not min-ma
 
 ## Settlement
 
-1. Odds API scores (`daysFrom` ≈ `SETTLE_DAYS_FROM`, default 3) for recent events  
+1. Odds API scores (`daysFrom` capped at **3** — API returns 422 above that) for recent events  
 2. **Historical** match to `master_matches` for older singles (`src/settle_historical.py`)  
-3. Expire stale unresolvable opens / parlays (void)
+3. Expire stale unresolvable opens / parlays (void) after **5 days** by default (`--expire-days`)
 
 Morning pipeline registers open bets **before** expire-open so bankroll is not wiped first.
 
