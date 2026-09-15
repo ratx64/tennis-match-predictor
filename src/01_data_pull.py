@@ -16,11 +16,30 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from config import settings
-from src.utils import clean_player_name, ensure_project_dirs, match_key, parse_date, remove_vig_two_way
+from src.utils import (
+    clean_player_name,
+    ensure_project_dirs,
+    match_key,
+    parse_date,
+    redact_secrets,
+    remove_vig_two_way,
+)
 
 
 def _print(msg: str) -> None:
-    print(f"[01_data_pull] {msg}")
+    print(f"[01_data_pull] {redact_secrets(msg)}")
+
+
+def _redact_exc(exc: BaseException) -> str:
+    return redact_secrets(exc)
+
+
+def _odds_remaining(response) -> int | None:
+    raw = response.headers.get("x-requests-remaining") or response.headers.get("X-Requests-Remaining")
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
 
 
 def _first_present(columns: list[str], candidates: list[str]) -> str | None:
@@ -596,7 +615,17 @@ def _fetch_available_tennis_sports() -> list[str]:
     url = f"{settings.odds_api_base}/sports"
     params = {"apiKey": settings.odds_api_key}
     response = requests.get(url, params=params, timeout=30)
-    response.raise_for_status()
+    remaining = _odds_remaining(response)
+    if remaining is not None:
+        _print(f"Odds API remaining requests: {remaining}")
+    if response.status_code in {401, 402, 403}:
+        raise RuntimeError(
+            f"Odds API auth/quota rejected (HTTP {response.status_code}, remaining={remaining})"
+        )
+    if response.status_code >= 400:
+        raise RuntimeError(f"Odds API sports list failed (HTTP {response.status_code})")
+    if remaining is not None and remaining <= 0:
+        raise RuntimeError(f"Odds API quota exhausted (remaining={remaining})")
 
     rows = response.json()
     keys: list[str] = []
@@ -629,10 +658,21 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
     try:
         discovered = _fetch_available_tennis_sports()
     except Exception as exc:  # noqa: BLE001
-        _print(f"Could not discover sports list from Odds API: {exc}")
+        _print(f"Could not discover sports list from Odds API: {_redact_exc(exc)}")
         discovered = []
+        # Auth/quota failures should not proceed to burn more calls.
+        msg = str(exc).lower()
+        if "quota" in msg or "auth" in msg or "rejected" in msg:
+            upcoming = pd.DataFrame(rows)
+            upcoming.to_csv(settings.upcoming_path, index=False)
+            return upcoming
 
     sport_keys = list(dict.fromkeys([*settings.odds_sports, *discovered]))
+    if not sport_keys:
+        _print("No tennis sport keys available for odds pull")
+        upcoming = pd.DataFrame(rows)
+        upcoming.to_csv(settings.upcoming_path, index=False)
+        return upcoming
 
     for sport in sport_keys:
         url = f"{settings.odds_api_base}/sports/{sport}/odds/"
@@ -644,12 +684,34 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
             "dateFormat": "iso",
         }
         _print(f"Pulling live odds: {sport}")
-        response = requests.get(url, params=params, timeout=30)
+        try:
+            response = requests.get(url, params=params, timeout=30)
+        except Exception as exc:  # noqa: BLE001
+            _print(f"Odds pull failed for {sport}: {_redact_exc(exc)}")
+            continue
+        remaining = _odds_remaining(response)
+        if remaining is not None:
+            _print(f"Odds API remaining requests: {remaining}")
+            if remaining <= 0 and response.status_code != 200:
+                _print("Odds API quota exhausted — skipping remaining sport pulls")
+                break
+        if response.status_code in {401, 402, 403}:
+            _print(
+                f"Odds API auth/quota rejected for {sport} "
+                f"(HTTP {response.status_code}, remaining={remaining})"
+            )
+            # Quota or key issue: don't burn more calls / spam journals with URLs.
+            break
         if response.status_code == 404:
             _print(f"Sport not available for this endpoint/key: {sport}")
             continue
-        response.raise_for_status()
+        if response.status_code >= 400:
+            _print(f"Odds pull HTTP {response.status_code} for {sport} — skipping sport")
+            continue
         events = response.json()
+        stop_after_sport = remaining is not None and remaining <= 0
+        if stop_after_sport:
+            _print("Odds API quota hit 0 after this pull — stopping further sport pulls")
 
         for event in events:
             bookmakers = event.get("bookmakers", [])
@@ -721,6 +783,9 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
                 }
             )
 
+        if stop_after_sport:
+            break
+
     upcoming = pd.DataFrame(rows)
     if upcoming.empty:
         _print("No upcoming events returned from Odds API")
@@ -753,13 +818,13 @@ def main() -> None:
         try:
             kaggle_supplement()
         except Exception as exc:  # noqa: BLE001
-            _print(f"Kaggle download skipped: {exc}")
+            _print(f"Kaggle download skipped: {_redact_exc(exc)}")
 
     if not args.skip_tennis_data:
         try:
             tennis_data_uk_odds(year=args.year)
         except Exception as exc:  # noqa: BLE001
-            _print(f"Historical odds pull skipped: {exc}")
+            _print(f"Historical odds pull skipped: {_redact_exc(exc)}")
 
     merge_historical()
 
@@ -767,7 +832,7 @@ def main() -> None:
         try:
             scrape_upcoming_with_odds()
         except Exception as exc:  # noqa: BLE001
-            _print(f"Upcoming odds pull skipped: {exc}")
+            _print(f"Upcoming odds pull skipped: {_redact_exc(exc)}")
 
     _print("All available data pull steps completed")
 

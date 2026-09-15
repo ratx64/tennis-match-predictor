@@ -50,6 +50,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Healthcheck for moneyball scheduler heartbeat")
     parser.add_argument("--heartbeat-file", default="logs/scheduler_heartbeat.json")
     parser.add_argument("--max-age-seconds", type=int, default=900, help="Max allowed heartbeat age")
+    parser.add_argument(
+        "--active-job-max-age-seconds",
+        type=int,
+        default=7200,
+        help="Max heartbeat age while scheduler reports an active_job (long features/train)",
+    )
     parser.add_argument("--require-jobs", default="morning,eod", help="Comma-separated job keys to verify")
     parser.add_argument("--allow-last-failed", action="store_true", help="Allow last job status to be failed")
     parser.add_argument("--skip-pid-check", action="store_true", help="Skip scheduler PID liveness validation")
@@ -95,8 +101,14 @@ def main() -> int:
     if age_seconds < 0:
         age_seconds = 0
 
-    if age_seconds > max(1, int(args.max_age_seconds)):
-        return fail(f"heartbeat stale ({int(age_seconds)}s old)")
+    active_job = str(payload.get("active_job") or "").strip()
+    max_age = max(1, int(args.max_age_seconds))
+    if active_job:
+        max_age = max(max_age, max(1, int(args.active_job_max_age_seconds)))
+
+    if age_seconds > max_age:
+        suffix = f" active_job={active_job}" if active_job else ""
+        return fail(f"heartbeat stale ({int(age_seconds)}s old){suffix}")
 
     jobs = payload.get("jobs", {})
     if not isinstance(jobs, dict):

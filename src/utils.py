@@ -12,6 +12,28 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def redact_secrets(text: object) -> str:
+    """Strip API keys/tokens from URLs and log-friendly exception text."""
+    value = str(text or "")
+    if not value:
+        return value
+
+    # Prefer a simple regex so logs stay readable (apiKey=*** not %2A%2A%2A).
+    value = re.sub(
+        r"([?&](?:apiKey|api_key|key|token|access_token|secret)=)[^&\s\"']+",
+        r"\1***",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"\b(ODDS_API_KEY|THE_ODDS_API_KEY|API_KEY)\s*[:=]\s*\S+",
+        r"\1=***",
+        value,
+        flags=re.IGNORECASE,
+    )
+    return value
+
+
 def ensure_project_dirs() -> None:
     """Ensure expected top-level directories exist."""
     for rel in ("data", "models", "src"):

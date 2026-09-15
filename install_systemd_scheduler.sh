@@ -33,6 +33,10 @@ RestartSec=15
 TimeoutStopSec=60
 KillSignal=SIGINT
 Environment=PYTHONUNBUFFERED=1
+Environment=FEATURES_SINCE_YEAR=2010
+MemoryHigh=2500M
+MemoryMax=3200M
+OOMPolicy=stop
 
 [Install]
 WantedBy=multi-user.target

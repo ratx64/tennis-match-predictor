@@ -118,7 +118,7 @@ if [[ "$SKIP_PID_CHECK" -eq 1 ]]; then
   PID_FLAG=" --skip-pid-check"
 fi
 
-HEALTH_LINE="${HEALTH_CRON} cd '${ROOT_DIR}' && '${PYTHON_BIN}' scripts/healthcheck.py --max-age-seconds ${MAX_AGE_SECONDS} --disk-path '${DISK_PATH}' --min-free-gb ${MIN_FREE_GB} --min-free-pct ${MIN_FREE_PCT}${PID_FLAG} >> '${LOG_DIR}/healthcheck.log' 2>&1 # moneyball-healthcheck"
+HEALTH_LINE="${HEALTH_CRON} cd '${ROOT_DIR}' && '${PYTHON_BIN}' scripts/healthcheck.py --max-age-seconds ${MAX_AGE_SECONDS} --active-job-max-age-seconds 7200 --disk-path '${DISK_PATH}' --min-free-gb ${MIN_FREE_GB} --min-free-pct ${MIN_FREE_PCT}${PID_FLAG} >> '${LOG_DIR}/healthcheck.log' 2>&1 # moneyball-healthcheck"
 BACKUP_LINE="${BACKUP_CRON} cd '${ROOT_DIR}' && '${BASH_BIN}' scripts/backup.sh >> '${LOG_DIR}/backup.log' 2>&1 # moneyball-backup"
 
 EXISTING_CRON="$(crontab -l 2>/dev/null || true)"

@@ -1,6 +1,8 @@
 ﻿from __future__ import annotations
 
 import argparse
+import gc
+import os
 import pickle
 import sys
 from collections import defaultdict
@@ -60,13 +62,53 @@ def _to_float(value: object) -> float:
     return float(numeric) if pd.notna(numeric) else float("nan")
 
 
-def load_master(path: Path) -> pd.DataFrame:
+_MASTER_KEEP_COLS = [
+    "match_date",
+    "surface",
+    "winner_name",
+    "loser_name",
+    "winner_rank",
+    "loser_rank",
+    "winner_age",
+    "loser_age",
+    "winner_ht",
+    "loser_ht",
+    "winner_hand",
+    "loser_hand",
+    "w_svpt",
+    "l_svpt",
+    "w_1stWon",
+    "l_1stWon",
+    "w_2ndWon",
+    "l_2ndWon",
+    "w_bpSaved",
+    "l_bpSaved",
+    "w_bpFaced",
+    "l_bpFaced",
+    "minutes",
+    "w_odds",
+    "l_odds",
+    "p1_odds",
+    "p2_odds",
+]
+
+
+def load_master(path: Path, since_year: int | None = None) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Master matches file not found: {path}. Run src/01_data_pull.py first.")
 
-    df = pd.read_csv(path, low_memory=False)
+    # Read only columns we need when present — keeps peak RSS down on 1M+ row masters.
+    header = pd.read_csv(path, nrows=0)
+    usecols = [c for c in _MASTER_KEEP_COLS if c in header.columns]
+    if "match_date" not in usecols:
+        usecols = None
+    df = pd.read_csv(path, low_memory=False, usecols=usecols)
     df["match_date"] = pd.to_datetime(df["match_date"], errors="coerce")
-    df = df.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+    df = df.dropna(subset=["match_date", "winner_name", "loser_name"])
+    if since_year and since_year > 0:
+        before = len(df)
+        df = df[df["match_date"].dt.year >= int(since_year)]
+        _print(f"Filtered master to since_year={since_year}: {before} -> {len(df)} rows")
     df["surface"] = df.get("surface", "Hard").map(normalize_surface)
     df = df.sort_values("match_date").reset_index(drop=True)
 
@@ -109,40 +151,38 @@ def add_pre_match_elo(df: pd.DataFrame, k_factor: float = 32.0, base_elo: float 
     surface_elo: dict[str, dict[str, float]] = defaultdict(dict)
     overall_elo: dict[str, float] = defaultdict(lambda: base_elo)
 
-    w_surface_pre: list[float] = []
-    l_surface_pre: list[float] = []
-    w_overall_pre: list[float] = []
-    l_overall_pre: list[float] = []
+    n = len(df)
+    w_surface_pre = np.empty(n, dtype=np.float32)
+    l_surface_pre = np.empty(n, dtype=np.float32)
+    w_overall_pre = np.empty(n, dtype=np.float32)
+    l_overall_pre = np.empty(n, dtype=np.float32)
 
-    for _, row in df.iterrows():
-        surface = row["surface"]
-        w = row["winner_clean"]
-        l = row["loser_clean"]
+    # itertuples is far cheaper than iterrows on ~1M rows and avoids Series churn.
+    for i, row in enumerate(df.itertuples(index=False)):
+        surface = row.surface
+        w = row.winner_clean
+        l = row.loser_clean
 
-        if w not in surface_elo[surface]:
-            surface_elo[surface][w] = base_elo
-        if l not in surface_elo[surface]:
-            surface_elo[surface][l] = base_elo
-
-        w_s = float(surface_elo[surface][w])
-        l_s = float(surface_elo[surface][l])
+        surf_map = surface_elo[surface]
+        w_s = float(surf_map.get(w, base_elo))
+        l_s = float(surf_map.get(l, base_elo))
         w_o = float(overall_elo[w])
         l_o = float(overall_elo[l])
 
-        w_surface_pre.append(w_s)
-        l_surface_pre.append(l_s)
-        w_overall_pre.append(w_o)
-        l_overall_pre.append(l_o)
+        w_surface_pre[i] = w_s
+        l_surface_pre[i] = l_s
+        w_overall_pre[i] = w_o
+        l_overall_pre[i] = l_o
 
         exp_w_s = 1.0 / (1.0 + (10.0 ** ((l_s - w_s) / 400.0)))
         exp_w_o = 1.0 / (1.0 + (10.0 ** ((l_o - w_o) / 400.0)))
 
-        surface_elo[surface][w] = w_s + k_factor * (1.0 - exp_w_s)
-        surface_elo[surface][l] = l_s + k_factor * (0.0 - exp_w_s)
+        surf_map[w] = w_s + k_factor * (1.0 - exp_w_s)
+        surf_map[l] = l_s + k_factor * (0.0 - exp_w_s)
         overall_elo[w] = w_o + k_factor * (1.0 - exp_w_o)
         overall_elo[l] = l_o + k_factor * (0.0 - exp_w_o)
 
-    out = df.copy()
+    out = df
     out["w_surface_elo_pre"] = w_surface_pre
     out["l_surface_elo_pre"] = l_surface_pre
     out["w_overall_elo_pre"] = w_overall_pre
@@ -156,30 +196,31 @@ def add_pre_match_elo(df: pd.DataFrame, k_factor: float = 32.0, base_elo: float 
 
 
 def add_pre_match_h2h(df: pd.DataFrame) -> pd.DataFrame:
-    h2h_store: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    h2h_store: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
 
-    w_pre: list[int] = []
-    l_pre: list[int] = []
+    n = len(df)
+    w_pre = np.empty(n, dtype=np.int16)
+    l_pre = np.empty(n, dtype=np.int16)
 
-    for _, row in df.iterrows():
-        w = row["winner_clean"]
-        l = row["loser_clean"]
-        key = tuple(sorted([w, l]))
+    for i, row in enumerate(df.itertuples(index=False)):
+        w = row.winner_clean
+        l = row.loser_clean
+        key = (w, l) if w <= l else (l, w)
+        bucket = h2h_store[key]
 
-        w_pre.append(int(h2h_store[key].get(w, 0)))
-        l_pre.append(int(h2h_store[key].get(l, 0)))
+        w_pre[i] = int(bucket.get(w, 0))
+        l_pre[i] = int(bucket.get(l, 0))
+        bucket[w] = int(bucket.get(w, 0)) + 1
 
-        h2h_store[key][w] = int(h2h_store[key].get(w, 0)) + 1
-
-    out = df.copy()
+    out = df
     out["w_h2h_pre"] = w_pre
     out["l_h2h_pre"] = l_pre
     return out
 
 
 def build_player_long(df: pd.DataFrame) -> pd.DataFrame:
-    enriched = df.copy()
-    enriched["match_id"] = np.arange(len(enriched))
+    enriched = df
+    enriched["match_id"] = np.arange(len(enriched), dtype=np.int32)
 
     winner = pd.DataFrame(
         {
@@ -411,18 +452,31 @@ def save_surface_elo_pickle(surface_elo_payload: dict[str, dict[str, float]]) ->
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build model features and player state")
     parser.add_argument("--master", type=str, default=str(settings.master_matches_path))
+    parser.add_argument(
+        "--since-year",
+        type=int,
+        default=int(os.environ.get("FEATURES_SINCE_YEAR", "0") or 0),
+        help="Optional earliest match year to keep (0 = all history). Env: FEATURES_SINCE_YEAR",
+    )
     args = parser.parse_args()
 
-    master = load_master(Path(args.master))
+    since_year = args.since_year if args.since_year and args.since_year > 0 else None
+    master = load_master(Path(args.master), since_year=since_year)
     _print(f"Loaded master rows: {len(master)}")
     if master.empty:
         raise ValueError("master_matches.csv has 0 rows. Re-run src/01_data_pull.py and verify data parsing.")
 
-    master_elo, elo_payload = add_pre_match_elo(master)
-    master_h2h = add_pre_match_h2h(master_elo)
-    long_df = build_player_long(master_h2h)
-    model_df = build_model_table(master_h2h, long_df)
+    master, elo_payload = add_pre_match_elo(master)
+    gc.collect()
+    master = add_pre_match_h2h(master)
+    gc.collect()
+    long_df = build_player_long(master)
+    model_df = build_model_table(master, long_df)
+    del master
+    gc.collect()
     state_df = build_player_state(long_df)
+    del long_df
+    gc.collect()
 
     settings.model_matches_path.parent.mkdir(parents=True, exist_ok=True)
     model_df.to_csv(settings.model_matches_path, index=False)

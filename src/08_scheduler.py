@@ -38,6 +38,14 @@ WEEKDAY_MAP = {
 
 TELEGRAM_LEVELS = {"off", "failures", "jobs", "morning_digest"}
 
+# Set by the main loop so long subprocess steps can refresh ops heartbeats.
+_STEP_HEARTBEAT_CB: Callable[[], None] | None = None
+
+
+def _set_step_heartbeat_cb(cb: Callable[[], None] | None) -> None:
+    global _STEP_HEARTBEAT_CB
+    _STEP_HEARTBEAT_CB = cb
+
 
 @dataclass(frozen=True)
 class RuntimeConfig:
@@ -246,19 +254,42 @@ def run_step(
     args: list[str],
     cfg: RuntimeConfig,
     logger: logging.Logger,
+    heartbeat_cb: Callable[[], None] | None = None,
 ) -> StepResult:
     total_attempts = max(1, cfg.step_retries + 1)
     last_error: str | None = None
+    heartbeat_every = 60
+    active_cb = heartbeat_cb or _STEP_HEARTBEAT_CB
 
     for attempt in range(1, total_attempts + 1):
         logger.info("Step start [%s] attempt %s/%s -> %s", name, attempt, total_attempts, " ".join(args))
         try:
-            result = subprocess.run(args, cwd=str(ROOT), timeout=cfg.step_timeout_seconds, check=False)
-            if result.returncode == 0:
-                logger.info("Step done [%s]", name)
-                return StepResult(ok=True, attempts=attempt, error=None)
-            last_error = f"exit_code={result.returncode}"
-            logger.error("Step failed [%s]: %s", name, last_error)
+            # Poll so long steps (esp. build_features) keep the ops heartbeat fresh.
+            with subprocess.Popen(args, cwd=str(ROOT)) as proc:
+                deadline = time.monotonic() + max(1, int(cfg.step_timeout_seconds))
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=10)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        raise subprocess.TimeoutExpired(args, cfg.step_timeout_seconds)
+                    try:
+                        returncode = proc.wait(timeout=min(heartbeat_every, max(1.0, remaining)))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if active_cb is not None:
+                            try:
+                                active_cb()
+                            except Exception:  # noqa: BLE001
+                                logger.debug("Heartbeat callback failed during step [%s]", name, exc_info=True)
+                if returncode == 0:
+                    logger.info("Step done [%s]", name)
+                    return StepResult(ok=True, attempts=attempt, error=None)
+                last_error = f"exit_code={returncode}"
+                logger.error("Step failed [%s]: %s", name, last_error)
         except subprocess.TimeoutExpired:
             last_error = f"timeout>{cfg.step_timeout_seconds}s"
             logger.error("Step failed [%s]: %s", name, last_error)
@@ -787,7 +818,21 @@ def main() -> None:
             for slot, job_name, fn in due_jobs:
                 active_job = job_name
                 write_heartbeat(cfg.heartbeat_file, now_local, cfg, state, active_job)
-                run_job(job_name, slot, fn, cfg, logger, state, now_local, notifier, host_name)
+
+                def _hb(job=job_name) -> None:
+                    write_heartbeat(
+                        cfg.heartbeat_file,
+                        datetime.now(tz),
+                        cfg,
+                        state,
+                        active_job=job,
+                    )
+
+                _set_step_heartbeat_cb(_hb)
+                try:
+                    run_job(job_name, slot, fn, cfg, logger, state, now_local, notifier, host_name)
+                finally:
+                    _set_step_heartbeat_cb(None)
                 active_job = None
 
             write_heartbeat(cfg.heartbeat_file, now_local, cfg, state, active_job)

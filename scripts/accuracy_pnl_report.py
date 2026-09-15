@@ -47,8 +47,20 @@ def main() -> int:
     # Prediction accuracy (resolved history)
     resolved = hist[hist["result"].fillna("pending").astype(str).str.lower().ne("pending")].copy()
     if "predicted_correct" in resolved.columns and resolved["predicted_correct"].notna().any():
-        pred_acc = float(resolved["predicted_correct"].mean())
-        pred_n = int(resolved["predicted_correct"].notna().sum())
+        correct = resolved["predicted_correct"]
+        # CSV may store bools as strings ("True"/"False"/"1"/"0").
+        if correct.dtype == object or str(correct.dtype).startswith("string"):
+            normalized = (
+                correct.astype(str)
+                .str.strip()
+                .str.lower()
+                .map({"true": 1, "false": 0, "1": 1, "0": 0, "yes": 1, "no": 0})
+            )
+            numeric = pd.to_numeric(normalized, errors="coerce")
+        else:
+            numeric = pd.to_numeric(correct, errors="coerce")
+        pred_n = int(numeric.notna().sum())
+        pred_acc = float(numeric.mean()) if pred_n else None
     elif not resolved.empty and "winner" in resolved.columns:
         mask = resolved["winner"].notna() & resolved["predicted_winner"].notna()
         pred_n = int(mask.sum())
