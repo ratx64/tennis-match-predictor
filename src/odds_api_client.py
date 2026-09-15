@@ -1,0 +1,365 @@
+"""Shared Odds API client with daily budget + sports-list caching.
+
+Free plan is ~500 requests/day (plus an hourly burst). Pulling every discovered
+tennis tournament key each morning burns that in one run. This client:
+
+- tracks local daily usage and honors x-requests-remaining
+- caches GET /sports for many hours
+- exposes a small helper to pick a capped set of active tennis keys
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import requests
+
+from config import settings
+from src.utils import redact_secrets
+
+UTC = timezone.utc
+
+
+@dataclass
+class OddsApiResponse:
+    ok: bool
+    status_code: int
+    payload: Any
+    remaining: int | None
+    used: int | None
+    skipped: str | None = None
+    error: str | None = None
+
+
+def _budget_path() -> Path:
+    return settings.logs_dir / "odds_api_budget.json"
+
+
+def _sports_cache_path() -> Path:
+    return settings.data_dir / "odds_sports_cache.json"
+
+
+def _utc_day() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _parse_int_header(response: requests.Response, *names: str) -> int | None:
+    for name in names:
+        raw = response.headers.get(name)
+        if raw is None:
+            continue
+        try:
+            return int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+class OddsApiClient:
+    def __init__(
+        self,
+        *,
+        daily_budget: int | None = None,
+        reserve_for_settle: int | None = None,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.api_key = settings.odds_api_key
+        self.base = settings.odds_api_base.rstrip("/")
+        self.daily_budget = max(
+            1,
+            int(
+                daily_budget
+                if daily_budget is not None
+                else getattr(settings, "odds_daily_budget", 450)
+            ),
+        )
+        self.reserve_for_settle = max(
+            0,
+            int(
+                reserve_for_settle
+                if reserve_for_settle is not None
+                else getattr(settings, "odds_reserve_for_settle", 40)
+            ),
+        )
+        self.session = session or requests.Session()
+        self._budget = self._load_budget()
+
+    def _load_budget(self) -> dict[str, Any]:
+        data = _load_json(_budget_path())
+        day = _utc_day()
+        if str(data.get("day_utc") or "") != day:
+            return {
+                "day_utc": day,
+                "requests": 0,
+                "remaining": None,
+                "used": None,
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+            }
+        return data
+
+    def _persist_budget(self) -> None:
+        self._budget["updated_at_utc"] = datetime.now(UTC).isoformat()
+        _save_json(_budget_path(), self._budget)
+
+    @property
+    def local_requests_today(self) -> int:
+        return int(self._budget.get("requests") or 0)
+
+    @property
+    def remaining(self) -> int | None:
+        value = self._budget.get("remaining")
+        return int(value) if value is not None else None
+
+    def requests_left_for(self, purpose: str = "odds") -> int:
+        """How many calls we still allow locally (before hitting the API)."""
+        remaining_budget = self.daily_budget - self.local_requests_today
+        if purpose == "odds":
+            remaining_budget -= self.reserve_for_settle
+        if self.remaining is not None:
+            remaining_budget = min(remaining_budget, self.remaining)
+        return max(0, int(remaining_budget))
+
+    def can_request(self, purpose: str = "odds", need: int = 1) -> bool:
+        return self.requests_left_for(purpose) >= max(1, need)
+
+    def get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        purpose: str = "odds",
+        timeout: int = 30,
+    ) -> OddsApiResponse:
+        if not self.api_key:
+            return OddsApiResponse(
+                ok=False,
+                status_code=0,
+                payload=None,
+                remaining=self.remaining,
+                used=None,
+                skipped="missing_api_key",
+                error="ODDS_API_KEY missing",
+            )
+
+        if not self.can_request(purpose=purpose, need=1):
+            return OddsApiResponse(
+                ok=False,
+                status_code=0,
+                payload=None,
+                remaining=self.remaining,
+                used=None,
+                skipped="daily_budget",
+                error=(
+                    f"Odds API daily budget reached "
+                    f"(local={self.local_requests_today}/{self.daily_budget}, "
+                    f"remaining={self.remaining}, purpose={purpose})"
+                ),
+            )
+
+        query = dict(params or {})
+        query["apiKey"] = self.api_key
+        url = f"{self.base}/{path.lstrip('/')}"
+        try:
+            response = self.session.get(url, params=query, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return OddsApiResponse(
+                ok=False,
+                status_code=0,
+                payload=None,
+                remaining=self.remaining,
+                used=None,
+                error=redact_secrets(exc),
+            )
+
+        remaining = _parse_int_header(
+            response, "x-requests-remaining", "X-Requests-Remaining"
+        )
+        used = _parse_int_header(response, "x-requests-used", "X-Requests-Used")
+        self._budget["requests"] = int(self._budget.get("requests") or 0) + 1
+        if remaining is not None:
+            self._budget["remaining"] = remaining
+        if used is not None:
+            self._budget["used"] = used
+        self._persist_budget()
+
+        if response.status_code >= 400:
+            return OddsApiResponse(
+                ok=False,
+                status_code=response.status_code,
+                payload=None,
+                remaining=remaining,
+                used=used,
+                error=f"HTTP {response.status_code}",
+            )
+
+        try:
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001
+            return OddsApiResponse(
+                ok=False,
+                status_code=response.status_code,
+                payload=None,
+                remaining=remaining,
+                used=used,
+                error=f"invalid JSON: {redact_secrets(exc)}",
+            )
+
+        return OddsApiResponse(
+            ok=True,
+            status_code=response.status_code,
+            payload=payload,
+            remaining=remaining,
+            used=used,
+        )
+
+
+def _priority(key: str) -> tuple[int, str]:
+    """Prefer majors / 1000s, then ATP/WTA tour keys, then the rest."""
+    k = key.lower()
+    if any(x in k for x in ("wimbledon", "us_open", "french_open", "australian_open")):
+        return (0, k)
+    if "1000" in k or "masters" in k:
+        return (1, k)
+    if k in {"tennis_atp", "tennis_wta", "tennis"}:
+        return (2, k)
+    if k.startswith("tennis_atp") or k.startswith("tennis_wta"):
+        return (3, k)
+    return (4, k)
+
+
+def list_active_tennis_sport_keys(
+    client: OddsApiClient,
+    *,
+    cache_hours: float | None = None,
+    force_refresh: bool = False,
+) -> list[str]:
+    """Return active tennis match keys, using a disk cache to avoid daily /sports spam."""
+    cache_hours = float(
+        cache_hours
+        if cache_hours is not None
+        else getattr(settings, "odds_sports_cache_hours", 20)
+    )
+    cache_path = _sports_cache_path()
+    cached = _load_json(cache_path)
+    cached_at = float(cached.get("fetched_at_unix") or 0)
+    cached_keys = cached.get("keys")
+    age_h = (time.time() - cached_at) / 3600.0 if cached_at else 1e9
+    if (
+        not force_refresh
+        and isinstance(cached_keys, list)
+        and cached_keys
+        and age_h <= max(0.1, cache_hours)
+    ):
+        return [str(k) for k in cached_keys if str(k).strip()]
+
+    response = client.get("sports", purpose="odds")
+    if not response.ok:
+        # Fall back to stale cache if present so a quota miss doesn't kill the day.
+        if isinstance(cached_keys, list) and cached_keys:
+            return [str(k) for k in cached_keys if str(k).strip()]
+        raise RuntimeError(response.error or response.skipped or "sports list failed")
+
+    rows = response.payload if isinstance(response.payload, list) else []
+    keys: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("key") or "").strip()
+        if not key.startswith("tennis"):
+            continue
+        if key.endswith("_winner") or key.endswith("_outrights"):
+            continue
+        # Prefer in-season keys; still keep inactive only if nothing else exists.
+        active = bool(row.get("active", True))
+        if not active:
+            continue
+        keys.append(key)
+
+    keys = sorted(set(keys), key=_priority)
+    _save_json(
+        cache_path,
+        {
+            "fetched_at_unix": time.time(),
+            "fetched_at_utc": datetime.now(UTC).isoformat(),
+            "keys": keys,
+            "remaining": response.remaining,
+        },
+    )
+    return keys
+
+
+def select_sport_keys_for_odds_pull(
+    discovered: list[str],
+    *,
+    configured: tuple[str, ...] | list[str] | None = None,
+    max_pulls: int | None = None,
+) -> list[str]:
+    """Choose a small set of sport keys for /odds pulls.
+
+    - If ODDS_SPORTS / configured is set and non-empty, use only those that are
+      discovered-active (or configured verbatim when discovery is empty).
+    - Otherwise take the top prioritized active tennis keys, capped.
+    """
+    max_pulls = max(
+        1,
+        int(
+            max_pulls
+            if max_pulls is not None
+            else getattr(settings, "odds_max_sport_pulls_per_run", 6)
+        ),
+    )
+    configured = tuple(
+        configured
+        if configured is not None
+        else getattr(settings, "odds_sports", ())
+    )
+    configured = tuple(k.strip() for k in configured if str(k).strip())
+    discovered = [k for k in discovered if str(k).strip()]
+
+    if configured:
+        discovered_set = set(discovered)
+        # Keep configured order; if discovery known, only keep active ones.
+        selected = [
+            k for k in configured if (not discovered_set or k in discovered_set)
+        ]
+        if not selected and configured:
+            selected = list(configured)
+        return selected[:max_pulls]
+
+    return sorted(discovered, key=_priority)[:max_pulls]
+
+
+def describe_budget(client: OddsApiClient) -> str:
+    return (
+        f"local={client.local_requests_today}/{client.daily_budget} "
+        f"api_remaining={client.remaining} "
+        f"odds_left={client.requests_left_for('odds')} "
+        f"settle_left={client.requests_left_for('settle')}"
+    )
+
+
+def budget_query_string(params: dict[str, Any]) -> str:
+    """Helper for tests/logging — never include raw apiKey."""
+    safe = {k: ("***" if k.lower() in {"apikey", "api_key"} else v) for k, v in params.items()}
+    return urlencode(safe, doseq=True)

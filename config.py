@@ -64,9 +64,27 @@ class Settings:
 
     odds_api_key: str = os.getenv("ODDS_API_KEY", "").strip()
     odds_api_base: str = "https://api.the-odds-api.com/v4"
-    odds_sports: tuple[str, ...] = ("tennis_atp", "tennis_wta")
-    odds_regions: str = "eu,us"
-    odds_markets: str = "h2h"
+    # Empty default = auto-pick a small set of *active* tennis keys from /sports.
+    # Set ODDS_SPORTS=tennis_atp_us_open,tennis_wta_us_open to pin exact keys.
+    odds_sports: tuple[str, ...] = tuple(
+        s.strip()
+        for s in os.getenv("ODDS_SPORTS", "").split(",")
+        if s.strip()
+    )
+    # One region per request is enough for value spotting and halves payload size.
+    odds_regions: str = os.getenv("ODDS_REGIONS", "eu").strip() or "eu"
+    odds_markets: str = os.getenv("ODDS_MARKETS", "h2h").strip() or "h2h"
+    # Free plan ~500/day; leave headroom for settle + retries.
+    odds_daily_budget: int = int(os.getenv("ODDS_DAILY_BUDGET", "450"))
+    odds_reserve_for_settle: int = int(os.getenv("ODDS_RESERVE_FOR_SETTLE", "40"))
+    odds_max_sport_pulls_per_run: int = int(os.getenv("ODDS_MAX_SPORT_PULLS_PER_RUN", "6"))
+    odds_sports_cache_hours: float = float(os.getenv("ODDS_SPORTS_CACHE_HOURS", "20"))
+    odds_discover_sports: bool = os.getenv("ODDS_DISCOVER_SPORTS", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
     # Tightened after full-threshold backtest: every prior filter had negative flat ROI.
     # Paper-trade with these constraints; re-evaluate after 100+ settled unit bets.

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -98,35 +97,54 @@ def _winner_from_event(event: dict[str, object]) -> str | None:
     return None
 
 
-def _fetch_scores_for_sport(sport_key: str, days_from: int) -> list[dict[str, object]]:
+def _fetch_scores_for_sport(
+    sport_key: str,
+    days_from: int,
+    client: "OddsApiClient | None" = None,
+) -> list[dict[str, object]]:
     if not settings.odds_api_key:
         raise RuntimeError("ODDS_API_KEY missing in .env")
 
-    url = f"{settings.odds_api_base}/sports/{sport_key}/scores/"
-    params = {
-        "apiKey": settings.odds_api_key,
-        # The Odds API scores endpoint rejects daysFrom > 3 (HTTP 422).
-        "daysFrom": max(1, min(int(days_from), 3)),
-        "dateFormat": "iso",
-    }
+    from src.odds_api_client import OddsApiClient
 
-    resp = requests.get(url, params=params, timeout=30)
-    if resp.status_code == 404:
+    api = client or OddsApiClient()
+    response = api.get(
+        f"sports/{sport_key}/scores",
+        {
+            # The Odds API scores endpoint rejects daysFrom > 3 (HTTP 422).
+            "daysFrom": max(1, min(int(days_from), 3)),
+            "dateFormat": "iso",
+        },
+        purpose="settle",
+    )
+    if response.skipped:
+        raise RuntimeError(response.error or response.skipped)
+    if response.status_code == 404:
         _print(f"Scores endpoint unavailable for sport key: {sport_key}")
         return []
-    resp.raise_for_status()
+    if not response.ok:
+        raise RuntimeError(response.error or f"HTTP {response.status_code}")
 
-    payload = resp.json()
+    payload = response.payload
     return payload if isinstance(payload, list) else []
 
 
 def _build_event_map(sport_keys: set[str], days_from: int) -> dict[str, tuple[bool, str | None]]:
+    from src.odds_api_client import OddsApiClient, describe_budget
+
     event_map: dict[str, tuple[bool, str | None]] = {}
+    client = OddsApiClient()
+    _print(f"Odds budget before settle: {describe_budget(client)}")
     for sport_key in sorted(sport_keys):
         if not sport_key or sport_key == "multi":
             continue
+        if not client.can_request(purpose="settle", need=1):
+            _print(
+                f"Stopping score pulls early — settle budget exhausted ({describe_budget(client)})"
+            )
+            break
         try:
-            events = _fetch_scores_for_sport(sport_key, days_from=days_from)
+            events = _fetch_scores_for_sport(sport_key, days_from=days_from, client=client)
         except Exception as exc:  # noqa: BLE001
             _print(f"Could not fetch scores for {sport_key}: {_safe_error_message(exc)}")
             continue
@@ -253,7 +271,15 @@ def main() -> None:
         if "event_id" in active.columns:
             active = active[active["event_id"].astype(str).ne("PARLAY")]
         sport_keys.update(active.get("sport_key", pd.Series(dtype=str)).dropna().astype(str).tolist())
-    sport_keys.update(pending_prediction_sport_keys())
+    # Prefer open-bet sports. Only spend leftover settle quota on prediction history.
+    pending_keys = set(pending_prediction_sport_keys())
+    if sport_keys:
+        _print(f"Settle sport keys from open bets: {sorted(sport_keys)}")
+    elif pending_keys:
+        # Cap prediction-only score pulls so a quiet book doesn't burn the day.
+        capped = sorted(pending_keys)[: max(1, int(getattr(settings, "odds_max_sport_pulls_per_run", 6)))]
+        sport_keys.update(capped)
+        _print(f"No open bets; settling prediction history for: {capped}")
 
     event_map = _build_event_map(sport_keys, days_from=args.days_from) if sport_keys else {}
     prediction_resolved = settle_prediction_history(event_map)
