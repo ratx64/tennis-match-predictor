@@ -25,6 +25,39 @@ from src.utils import (
     remove_vig_two_way,
 )
 
+UPCOMING_COLUMNS = [
+    "event_id",
+    "sport_key",
+    "commence_time",
+    "surface",
+    "p1",
+    "p2",
+    "p1_best_odds",
+    "p2_best_odds",
+    "p1_best_bookie",
+    "p2_best_bookie",
+    "p1_implied_fair",
+    "p2_implied_fair",
+    "favorite",
+    "best_odds",
+    "bookie_implied",
+]
+
+
+def _write_upcoming(rows: list[dict[str, object]] | pd.DataFrame) -> pd.DataFrame:
+    """Always write a headered upcoming.csv so downstream predict never sees a 0-byte file."""
+    upcoming = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
+    if upcoming.empty:
+        upcoming = pd.DataFrame(columns=UPCOMING_COLUMNS)
+    else:
+        for col in UPCOMING_COLUMNS:
+            if col not in upcoming.columns:
+                upcoming[col] = pd.NA
+        upcoming = upcoming[UPCOMING_COLUMNS]
+    settings.upcoming_path.parent.mkdir(parents=True, exist_ok=True)
+    upcoming.to_csv(settings.upcoming_path, index=False)
+    return upcoming
+
 
 def _print(msg: str) -> None:
     print(f"[01_data_pull] {redact_secrets(msg)}")
@@ -631,9 +664,7 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
             discovered = []
             msg = str(exc).lower()
             if "quota" in msg or "budget" in msg or "auth" in msg or "rejected" in msg:
-                upcoming = pd.DataFrame(rows)
-                upcoming.to_csv(settings.upcoming_path, index=False)
-                return upcoming
+                return _write_upcoming(rows)
 
     sport_keys = select_sport_keys_for_odds_pull(
         discovered,
@@ -644,9 +675,7 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
     odds_left = client.requests_left_for("odds")
     if odds_left <= 0:
         _print(f"Skipping odds pulls — no budget left ({describe_budget(client)})")
-        upcoming = pd.DataFrame(rows)
-        upcoming.to_csv(settings.upcoming_path, index=False)
-        return upcoming
+        return _write_upcoming(rows)
     if len(sport_keys) > odds_left:
         _print(
             f"Capping sport pulls {len(sport_keys)} -> {odds_left} to stay in daily budget"
@@ -655,9 +684,7 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
 
     if not sport_keys:
         _print("No tennis sport keys selected for odds pull")
-        upcoming = pd.DataFrame(rows)
-        upcoming.to_csv(settings.upcoming_path, index=False)
-        return upcoming
+        return _write_upcoming(rows)
 
     _print(f"Pulling odds for {len(sport_keys)} sport key(s): {', '.join(sport_keys)}")
 
@@ -773,15 +800,14 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
         if stop_after_sport:
             break
 
-    upcoming = pd.DataFrame(rows)
+    upcoming = _write_upcoming(rows)
     if upcoming.empty:
         _print("No upcoming events returned from Odds API")
-        upcoming.to_csv(settings.upcoming_path, index=False)
         return upcoming
 
     upcoming["commence_time"] = parse_date(upcoming["commence_time"])
     upcoming = upcoming.sort_values("commence_time").reset_index(drop=True)
-    upcoming.to_csv(settings.upcoming_path, index=False)
+    upcoming = _write_upcoming(upcoming)
     _print(f"Saved upcoming odds: {len(upcoming)} rows -> {settings.upcoming_path}")
     return upcoming
 

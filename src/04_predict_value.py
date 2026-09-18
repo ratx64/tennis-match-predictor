@@ -73,10 +73,36 @@ def load_artifact(path: Path) -> dict[str, object]:
     return artifact
 
 
+UPCOMING_COLUMNS = [
+    "event_id",
+    "sport_key",
+    "commence_time",
+    "surface",
+    "p1",
+    "p2",
+    "p1_best_odds",
+    "p2_best_odds",
+    "p1_best_bookie",
+    "p2_best_bookie",
+    "p1_implied_fair",
+    "p2_implied_fair",
+    "favorite",
+    "best_odds",
+    "bookie_implied",
+]
+
+
 def load_upcoming(path: Path) -> pd.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Upcoming file not found: {path}. Run src/01_data_pull.py first.")
-    df = pd.read_csv(path)
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        # Quota skips / failed pulls may leave a 0-byte file. Treat as no slate.
+        _print(f"Upcoming file is empty ({path}); nothing to score")
+        return pd.DataFrame(columns=UPCOMING_COLUMNS)
+    if df.empty:
+        return pd.DataFrame(columns=list(df.columns) or UPCOMING_COLUMNS)
     required = {"p1", "p2", "p1_best_odds", "p2_best_odds"}
     missing = required - set(df.columns)
     if missing:
