@@ -33,6 +33,8 @@ MODEL_FEATURE_COLUMNS = [
     "rolling_bp_conv_diff",
     "h2h_diff",
     "fatigue_diff",
+    # Market prior used by train/backtest/predict (derived from book implied/odds).
+    "market_fair_p1",
 ]
 
 MODEL_TABLE_COLUMNS = [
@@ -368,6 +370,15 @@ def build_model_table(master: pd.DataFrame, long_df: pd.DataFrame) -> pd.DataFra
             "p2_odds": _to_float(src.get(p2_odds_col)),
             "p1_bookie_implied": _to_float(src.get(p1_fair_col)),
             "p2_bookie_implied": _to_float(src.get(p2_fair_col)),
+            "market_fair_p1": (
+                (
+                    lambda p1_f, p2_f: (
+                        p1_f / (p1_f + p2_f)
+                        if np.isfinite(p1_f) and np.isfinite(p2_f) and (p1_f + p2_f) > 0
+                        else float("nan")
+                    )
+                )(_to_float(src.get(p1_fair_col)), _to_float(src.get(p2_fair_col)))
+            ),
             "surface_elo_diff": float(src[f"{p1}_pre_surface_elo"] - src[f"{p2}_pre_surface_elo"]),
             "overall_elo_diff": float(src[f"{p1}_pre_overall_elo"] - src[f"{p2}_pre_overall_elo"]),
             "blended_elo_diff": float(src[f"{p1}_pre_blended_elo"] - src[f"{p2}_pre_blended_elo"]),
@@ -394,6 +405,18 @@ def build_model_table(master: pd.DataFrame, long_df: pd.DataFrame) -> pd.DataFra
 
     model_df = pd.DataFrame(records)
     model_df = model_df.dropna(subset=["match_date", "p1", "p2"]).copy()
+    # Fill market prior gaps from decimal odds when fair probs were missing.
+    if "market_fair_p1" in model_df.columns:
+        need = model_df["market_fair_p1"].isna()
+        if need.any():
+            from src.utils import remove_vig_two_way
+
+            for idx in model_df.index[need]:
+                a, b = remove_vig_two_way(model_df.at[idx, "p1_odds"], model_df.at[idx, "p2_odds"])
+                if np.isfinite(a) and np.isfinite(b) and a + b > 0:
+                    model_df.at[idx, "market_fair_p1"] = float(a)
+        model_df["market_fair_p1"] = pd.to_numeric(model_df["market_fair_p1"], errors="coerce").fillna(0.5)
+        model_df["market_fair_p1"] = model_df["market_fair_p1"].clip(0.01, 0.99)
     for col in MODEL_TABLE_COLUMNS:
         if col not in model_df.columns:
             model_df[col] = np.nan

@@ -129,6 +129,12 @@ def load_model_table(path: Path, master_path: Path) -> pd.DataFrame:
             df[col] = np.nan
         df[col] = _to_num(df[col])
 
+    # Train persists market_fair_p1 only in-memory / feature list; the CSV from
+    # 02_features may omit it. Derive the same prior backtest expects.
+    from src.train_market import ensure_market_features
+
+    df = ensure_market_features(df)
+
     return df.sort_values("match_date").reset_index(drop=True)
 
 

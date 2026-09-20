@@ -346,9 +346,20 @@ def morning_pipeline(cfg: RuntimeConfig, logger: logging.Logger, now_local: date
         ]
     )
 
+    # Weekly train/backtest must not block live predict when the slate is empty
+    # or a non-critical eval step fails.
+    soft_fail_steps = {"train_model_weekly", "train_model_daily", "backtest_weekly", "backtest_daily"}
+
     for step_name, cmd in steps:
         result = run_step(step_name, cmd, cfg, logger)
         if not result.ok:
+            if step_name in soft_fail_steps:
+                logger.error(
+                    "Morning step [%s] failed (%s) — continuing so predict/register still run",
+                    step_name,
+                    result.error,
+                )
+                continue
             logger.error("Morning pipeline stopped after failed step [%s]", step_name)
             return False
 
