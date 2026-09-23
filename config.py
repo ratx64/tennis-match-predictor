@@ -74,11 +74,19 @@ class Settings:
     # One region per request is enough for value spotting and halves payload size.
     odds_regions: str = os.getenv("ODDS_REGIONS", "eu").strip() or "eu"
     odds_markets: str = os.getenv("ODDS_MARKETS", "h2h").strip() or "h2h"
-    # Free plan ~500/day; leave headroom for settle + retries.
-    odds_daily_budget: int = int(os.getenv("ODDS_DAILY_BUDGET", "450"))
-    odds_reserve_for_settle: int = int(os.getenv("ODDS_RESERVE_FOR_SETTLE", "40"))
-    odds_max_sport_pulls_per_run: int = int(os.getenv("ODDS_MAX_SPORT_PULLS_PER_RUN", "6"))
-    odds_sports_cache_hours: float = float(os.getenv("ODDS_SPORTS_CACHE_HOURS", "20"))
+    # Free Starter plan = 500 credits/month (https://the-odds-api.com/#get-access).
+    # Prefer ODDS_MONTHLY_BUDGET; ODDS_DAILY_BUDGET kept as legacy alias.
+    odds_monthly_budget: int = int(
+        os.getenv("ODDS_MONTHLY_BUDGET", os.getenv("ODDS_DAILY_BUDGET", "480"))
+    )
+    odds_daily_budget: int = odds_monthly_budget  # legacy alias used by older code paths
+    odds_daily_soft_cap: int = int(os.getenv("ODDS_DAILY_SOFT_CAP", "12"))
+    odds_reserve_for_settle: int = int(os.getenv("ODDS_RESERVE_FOR_SETTLE", "60"))
+    odds_max_sport_pulls_per_run: int = int(os.getenv("ODDS_MAX_SPORT_PULLS_PER_RUN", "2"))
+    odds_sports_cache_hours: float = float(os.getenv("ODDS_SPORTS_CACHE_HOURS", "72"))
+    odds_min_hours_between_odds_pulls: float = float(
+        os.getenv("ODDS_MIN_HOURS_BETWEEN_ODDS_PULLS", "20")
+    )
     odds_discover_sports: bool = os.getenv("ODDS_DISCOVER_SPORTS", "1").strip().lower() in {
         "1",
         "true",

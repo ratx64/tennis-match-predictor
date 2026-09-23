@@ -1,11 +1,15 @@
-"""Shared Odds API client with daily budget + sports-list caching.
+"""Shared Odds API client with monthly budget + sports-list caching.
 
-Free plan is ~500 requests/day (plus an hourly burst). Pulling every discovered
-tennis tournament key each morning burns that in one run. This client:
+The Odds API free (Starter) plan is 500 credits **per month**, not per day:
+https://the-odds-api.com/#get-access
 
-- tracks local daily usage and honors x-requests-remaining
-- caches GET /sports for many hours
-- exposes a small helper to pick a capped set of active tennis keys
+Pulling every discovered tennis tournament key each morning can exhaust the
+whole month in one run. This client:
+
+- tracks local monthly usage and honors x-requests-remaining
+- applies a soft daily cap so one bad day cannot burn the month
+- caches GET /sports for multiple days
+- exposes helpers to pick a tiny set of active tennis keys
 """
 
 from __future__ import annotations
@@ -45,6 +49,10 @@ def _sports_cache_path() -> Path:
     return settings.data_dir / "odds_sports_cache.json"
 
 
+def _utc_month() -> str:
+    return datetime.now(UTC).strftime("%Y-%m")
+
+
 def _utc_day() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d")
 
@@ -80,18 +88,27 @@ class OddsApiClient:
     def __init__(
         self,
         *,
-        daily_budget: int | None = None,
+        monthly_budget: int | None = None,
+        daily_soft_cap: int | None = None,
         reserve_for_settle: int | None = None,
         session: requests.Session | None = None,
     ) -> None:
         self.api_key = settings.odds_api_key
         self.base = settings.odds_api_base.rstrip("/")
-        self.daily_budget = max(
+        # Prefer new monthly setting; fall back to legacy odds_daily_budget name.
+        default_monthly = getattr(settings, "odds_monthly_budget", None)
+        if default_monthly is None:
+            default_monthly = getattr(settings, "odds_daily_budget", 480)
+        self.monthly_budget = max(
+            1,
+            int(monthly_budget if monthly_budget is not None else default_monthly),
+        )
+        self.daily_soft_cap = max(
             1,
             int(
-                daily_budget
-                if daily_budget is not None
-                else getattr(settings, "odds_daily_budget", 450)
+                daily_soft_cap
+                if daily_soft_cap is not None
+                else getattr(settings, "odds_daily_soft_cap", 12)
             ),
         )
         self.reserve_for_settle = max(
@@ -99,7 +116,7 @@ class OddsApiClient:
             int(
                 reserve_for_settle
                 if reserve_for_settle is not None
-                else getattr(settings, "odds_reserve_for_settle", 40)
+                else getattr(settings, "odds_reserve_for_settle", 60)
             ),
         )
         self.session = session or requests.Session()
@@ -107,24 +124,42 @@ class OddsApiClient:
 
     def _load_budget(self) -> dict[str, Any]:
         data = _load_json(_budget_path())
+        month = _utc_month()
         day = _utc_day()
-        if str(data.get("day_utc") or "") != day:
+        if str(data.get("month_utc") or "") != month:
             return {
+                "month_utc": month,
                 "day_utc": day,
+                "requests_month": 0,
+                "requests_day": 0,
+                # legacy field kept for older dashboards/scripts
                 "requests": 0,
                 "remaining": None,
                 "used": None,
                 "updated_at_utc": datetime.now(UTC).isoformat(),
             }
+        if str(data.get("day_utc") or "") != day:
+            data["day_utc"] = day
+            data["requests_day"] = 0
+        # Migrate older daily-only files.
+        if "requests_month" not in data and "requests" in data:
+            data["requests_month"] = int(data.get("requests") or 0)
+        if "requests_day" not in data:
+            data["requests_day"] = int(data.get("requests") or 0) if str(data.get("day_utc")) == day else 0
         return data
 
     def _persist_budget(self) -> None:
         self._budget["updated_at_utc"] = datetime.now(UTC).isoformat()
+        self._budget["requests"] = int(self._budget.get("requests_month") or 0)
         _save_json(_budget_path(), self._budget)
 
     @property
-    def local_requests_today(self) -> int:
-        return int(self._budget.get("requests") or 0)
+    def local_requests_month(self) -> int:
+        return int(self._budget.get("requests_month") or 0)
+
+    @property
+    def local_requests_day(self) -> int:
+        return int(self._budget.get("requests_day") or 0)
 
     @property
     def remaining(self) -> int | None:
@@ -133,9 +168,15 @@ class OddsApiClient:
 
     def requests_left_for(self, purpose: str = "odds") -> int:
         """How many calls we still allow locally (before hitting the API)."""
-        remaining_budget = self.daily_budget - self.local_requests_today
+        left_month = self.monthly_budget - self.local_requests_month
+        left_day = self.daily_soft_cap - self.local_requests_day
+        remaining_budget = min(left_month, left_day)
         if purpose == "odds":
-            remaining_budget -= self.reserve_for_settle
+            # Keep settle headroom inside the monthly budget.
+            remaining_budget = min(
+                remaining_budget,
+                (self.monthly_budget - self.reserve_for_settle) - self.local_requests_month,
+            )
         if self.remaining is not None:
             remaining_budget = min(remaining_budget, self.remaining)
         return max(0, int(remaining_budget))
@@ -169,10 +210,11 @@ class OddsApiClient:
                 payload=None,
                 remaining=self.remaining,
                 used=None,
-                skipped="daily_budget",
+                skipped="monthly_budget",
                 error=(
-                    f"Odds API daily budget reached "
-                    f"(local={self.local_requests_today}/{self.daily_budget}, "
+                    f"Odds API budget reached "
+                    f"(month={self.local_requests_month}/{self.monthly_budget}, "
+                    f"day={self.local_requests_day}/{self.daily_soft_cap}, "
                     f"remaining={self.remaining}, purpose={purpose})"
                 ),
             )
@@ -196,7 +238,8 @@ class OddsApiClient:
             response, "x-requests-remaining", "X-Requests-Remaining"
         )
         used = _parse_int_header(response, "x-requests-used", "X-Requests-Used")
-        self._budget["requests"] = int(self._budget.get("requests") or 0) + 1
+        self._budget["requests_month"] = int(self._budget.get("requests_month") or 0) + 1
+        self._budget["requests_day"] = int(self._budget.get("requests_day") or 0) + 1
         if remaining is not None:
             self._budget["remaining"] = remaining
         if used is not None:
@@ -254,11 +297,11 @@ def list_active_tennis_sport_keys(
     cache_hours: float | None = None,
     force_refresh: bool = False,
 ) -> list[str]:
-    """Return active tennis match keys, using a disk cache to avoid daily /sports spam."""
+    """Return active tennis match keys, using a disk cache to avoid /sports spam."""
     cache_hours = float(
         cache_hours
         if cache_hours is not None
-        else getattr(settings, "odds_sports_cache_hours", 20)
+        else getattr(settings, "odds_sports_cache_hours", 72)
     )
     cache_path = _sports_cache_path()
     cached = _load_json(cache_path)
@@ -273,9 +316,18 @@ def list_active_tennis_sport_keys(
     ):
         return [str(k) for k in cached_keys if str(k).strip()]
 
+    # If the month is already empty, never spend a credit just to refresh cache.
+    if not client.can_request(purpose="odds", need=1):
+        if isinstance(cached_keys, list) and cached_keys:
+            return [str(k) for k in cached_keys if str(k).strip()]
+        raise RuntimeError(
+            client.requests_left_for("odds") == 0
+            and "Odds API monthly/daily budget empty — using no sports keys"
+            or "Odds API budget empty"
+        )
+
     response = client.get("sports", purpose="odds")
     if not response.ok:
-        # Fall back to stale cache if present so a quota miss doesn't kill the day.
         if isinstance(cached_keys, list) and cached_keys:
             return [str(k) for k in cached_keys if str(k).strip()]
         raise RuntimeError(response.error or response.skipped or "sports list failed")
@@ -290,7 +342,6 @@ def list_active_tennis_sport_keys(
             continue
         if key.endswith("_winner") or key.endswith("_outrights"):
             continue
-        # Prefer in-season keys; still keep inactive only if nothing else exists.
         active = bool(row.get("active", True))
         if not active:
             continue
@@ -315,18 +366,13 @@ def select_sport_keys_for_odds_pull(
     configured: tuple[str, ...] | list[str] | None = None,
     max_pulls: int | None = None,
 ) -> list[str]:
-    """Choose a small set of sport keys for /odds pulls.
-
-    - If ODDS_SPORTS / configured is set and non-empty, use only those that are
-      discovered-active (or configured verbatim when discovery is empty).
-    - Otherwise take the top prioritized active tennis keys, capped.
-    """
+    """Choose a small set of sport keys for /odds pulls."""
     max_pulls = max(
         1,
         int(
             max_pulls
             if max_pulls is not None
-            else getattr(settings, "odds_max_sport_pulls_per_run", 6)
+            else getattr(settings, "odds_max_sport_pulls_per_run", 2)
         ),
     )
     configured = tuple(
@@ -339,7 +385,6 @@ def select_sport_keys_for_odds_pull(
 
     if configured:
         discovered_set = set(discovered)
-        # Keep configured order; if discovery known, only keep active ones.
         selected = [
             k for k in configured if (not discovered_set or k in discovered_set)
         ]
@@ -350,9 +395,33 @@ def select_sport_keys_for_odds_pull(
     return sorted(discovered, key=_priority)[:max_pulls]
 
 
+def upcoming_odds_pull_is_fresh(
+    upcoming_path: Path | None = None,
+    *,
+    min_hours: float | None = None,
+) -> bool:
+    """True when upcoming.csv exists, non-empty, and recent enough to skip a pull."""
+    path = upcoming_path or settings.upcoming_path
+    min_hours = float(
+        min_hours
+        if min_hours is not None
+        else getattr(settings, "odds_min_hours_between_odds_pulls", 20)
+    )
+    if not path.exists():
+        return False
+    try:
+        if path.stat().st_size < 32:
+            return False
+        age_h = (time.time() - path.stat().st_mtime) / 3600.0
+        return age_h <= max(0.0, min_hours)
+    except OSError:
+        return False
+
+
 def describe_budget(client: OddsApiClient) -> str:
     return (
-        f"local={client.local_requests_today}/{client.daily_budget} "
+        f"month={client.local_requests_month}/{client.monthly_budget} "
+        f"day={client.local_requests_day}/{client.daily_soft_cap} "
         f"api_remaining={client.remaining} "
         f"odds_left={client.requests_left_for('odds')} "
         f"settle_left={client.requests_left_for('settle')}"

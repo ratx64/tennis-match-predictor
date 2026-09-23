@@ -648,11 +648,34 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
         describe_budget,
         list_active_tennis_sport_keys,
         select_sport_keys_for_odds_pull,
+        upcoming_odds_pull_is_fresh,
     )
 
     rows: list[dict[str, object]] = []
     client = OddsApiClient()
     _print(f"Odds budget before pull: {describe_budget(client)}")
+
+    if upcoming_odds_pull_is_fresh(settings.upcoming_path):
+        _print(
+            f"Skipping odds pull — {settings.upcoming_path.name} is fresh "
+            f"(<{getattr(settings, 'odds_min_hours_between_odds_pulls', 20)}h)"
+        )
+        try:
+            return pd.read_csv(settings.upcoming_path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not client.can_request(purpose="odds", need=1):
+        _print(f"Skipping odds pulls — no budget left ({describe_budget(client)})")
+        upcoming = pd.DataFrame(rows)
+        # Keep prior file if present so predict can still run on stale slate.
+        if settings.upcoming_path.exists() and settings.upcoming_path.stat().st_size > 32:
+            try:
+                return pd.read_csv(settings.upcoming_path)
+            except Exception:  # noqa: BLE001
+                pass
+        upcoming.to_csv(settings.upcoming_path, index=False)
+        return upcoming
 
     discovered: list[str] = []
     if settings.odds_discover_sports or not settings.odds_sports:
