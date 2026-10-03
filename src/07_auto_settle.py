@@ -289,24 +289,54 @@ def main() -> None:
     resolved = auto_build_settled(open_bets_path, days_from=args.days_from, event_map=event_map)
 
     # Odds API only covers ~3 days; fill older singles from master_matches.
+    # Bound the master CSV load to open-bet dates so a 200MB file cannot OOM the host.
     try:
         from src.settle_historical import (
+            _bet_day,
             _load_master_index,
             resolve_open_bets_from_master,
         )
 
         open_now = _load_dataset(open_bets_path, "open_bets")
-        master = _load_master_index(settings.master_matches_path)
-        hist = resolve_open_bets_from_master(open_now, master, day_window=2)
-        if not hist.empty:
-            _print(f"Historical master matches resolved candidates: {len(hist)}")
-            if resolved.empty:
-                resolved = hist
-            else:
-                resolved = (
-                    pd.concat([resolved, hist], ignore_index=True)
-                    .drop_duplicates(subset=["bet_id"], keep="first")
-                )
+        active_now = open_now
+        if not active_now.empty and "status" in active_now.columns:
+            active_now = active_now[active_now["status"].astype(str).str.lower().eq("open")]
+        if not active_now.empty and "event_id" in active_now.columns:
+            active_now = active_now[active_now["event_id"].astype(str).ne("PARLAY")]
+
+        day_window = 2
+        bet_days = []
+        if not active_now.empty:
+            for _, row in active_now.iterrows():
+                d = _bet_day(row)
+                if d is not None:
+                    bet_days.append(d)
+
+        if not bet_days:
+            _print("Historical settle skipped: no open singles with parseable dates")
+        else:
+            min_day = min(bet_days) - pd.Timedelta(days=day_window + 1)
+            max_day = max(bet_days) + pd.Timedelta(days=day_window + 1)
+            _print(
+                f"Historical master load window: {min_day.date()} .. {max_day.date()} "
+                f"({len(bet_days)} open singles)"
+            )
+            master = _load_master_index(
+                settings.master_matches_path,
+                min_day=min_day,
+                max_day=max_day,
+            )
+            _print(f"Historical master rows in window: {len(master)}")
+            hist = resolve_open_bets_from_master(open_now, master, day_window=day_window)
+            if not hist.empty:
+                _print(f"Historical master matches resolved candidates: {len(hist)}")
+                if resolved.empty:
+                    resolved = hist
+                else:
+                    resolved = (
+                        pd.concat([resolved, hist], ignore_index=True)
+                        .drop_duplicates(subset=["bet_id"], keep="first")
+                    )
     except Exception as exc:  # noqa: BLE001
         _print(f"Historical settle skipped: {_safe_error_message(exc)}")
 

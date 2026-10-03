@@ -47,16 +47,51 @@ def _save_dataset(df: pd.DataFrame, csv_path: Path, table_key: str) -> None:
     export_csv(csv_path, df)
 
 
-def _load_master_index(master_path: Path) -> pd.DataFrame:
+def _load_master_index(
+    master_path: Path,
+    *,
+    min_day: pd.Timestamp | None = None,
+    max_day: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Load master match winners. Optional min_day/max_day chunk-filter so we never hold the full 200MB CSV."""
     if not master_path.exists():
         return pd.DataFrame()
     cols = ["match_date", "winner_name", "loser_name", "tourney_name"]
-    master = pd.read_csv(master_path, low_memory=False, usecols=lambda c: c in cols)
+    min_ts = pd.Timestamp(min_day) if min_day is not None else None
+    max_ts = pd.Timestamp(max_day) if max_day is not None else None
+
+    chunks: list[pd.DataFrame] = []
+    # Chunked read keeps peak RSS bounded when a date window is supplied.
+    reader = pd.read_csv(
+        master_path,
+        low_memory=False,
+        usecols=lambda c: c in cols,
+        chunksize=100_000 if (min_ts is not None or max_ts is not None) else None,
+    )
+    if not isinstance(reader, pd.DataFrame):
+        for chunk in reader:
+            chunk = chunk.copy()
+            chunk["match_date"] = pd.to_datetime(chunk["match_date"], errors="coerce")
+            chunk = chunk.dropna(subset=["match_date", "winner_name", "loser_name"])
+            if min_ts is not None:
+                chunk = chunk[chunk["match_date"] >= min_ts]
+            if max_ts is not None:
+                chunk = chunk[chunk["match_date"] <= max_ts]
+            if not chunk.empty:
+                chunks.append(chunk)
+        master = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame(columns=cols)
+    else:
+        master = reader.copy()
+        master["match_date"] = pd.to_datetime(master["match_date"], errors="coerce")
+        master = master.dropna(subset=["match_date", "winner_name", "loser_name"])
+        if min_ts is not None:
+            master = master[master["match_date"] >= min_ts]
+        if max_ts is not None:
+            master = master[master["match_date"] <= max_ts]
+
     if master.empty:
         return master
     master = master.copy()
-    master["match_date"] = pd.to_datetime(master["match_date"], errors="coerce")
-    master = master.dropna(subset=["match_date", "winner_name", "loser_name"])
     master["w"] = master["winner_name"].map(clean_player_name)
     master["l"] = master["loser_name"].map(clean_player_name)
     master["day"] = master["match_date"].dt.normalize()
