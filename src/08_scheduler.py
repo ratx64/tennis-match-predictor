@@ -312,8 +312,12 @@ def is_weekly_day(now_local: datetime, weekday: int) -> bool:
 def morning_pipeline(cfg: RuntimeConfig, logger: logging.Logger, now_local: datetime) -> bool:
     steps: list[tuple[str, list[str]]] = [
         ("auto_settle_overnight", [sys.executable, "src/07_auto_settle.py", "--days-from", str(cfg.days_from)]),
-        ("apply_overnight_settlement", [sys.executable, "src/05_bankroll.py"]),
         ("pull_data", [sys.executable, "src/01_data_pull.py"]),
+        (
+            "settle_historical",
+            [sys.executable, "src/settle_historical.py", "--apply-bankroll", "--expire-days", "5"],
+        ),
+        ("apply_overnight_settlement", [sys.executable, "src/05_bankroll.py"]),
         ("build_features", [sys.executable, "src/02_features.py"]),
     ]
 
@@ -348,7 +352,14 @@ def morning_pipeline(cfg: RuntimeConfig, logger: logging.Logger, now_local: date
 
     # Weekly train/backtest must not block live predict when the slate is empty
     # or a non-critical eval step fails.
-    soft_fail_steps = {"train_model_weekly", "train_model_daily", "backtest_weekly", "backtest_daily"}
+    # Historical settle scans master_matches. A failure must not skip predict.
+    soft_fail_steps = {
+        "train_model_weekly",
+        "train_model_daily",
+        "backtest_weekly",
+        "backtest_daily",
+        "settle_historical",
+    }
 
     for step_name, cmd in steps:
         result = run_step(step_name, cmd, cfg, logger)
@@ -369,12 +380,25 @@ def morning_pipeline(cfg: RuntimeConfig, logger: logging.Logger, now_local: date
 def end_of_day_pipeline(cfg: RuntimeConfig, logger: logging.Logger, _now_local: datetime) -> bool:
     steps: list[tuple[str, list[str]]] = [
         ("auto_settle", [sys.executable, "src/07_auto_settle.py", "--days-from", str(cfg.days_from)]),
+        (
+            "settle_historical",
+            [sys.executable, "src/settle_historical.py", "--apply-bankroll", "--expire-days", "5"],
+        ),
         ("apply_settlement", [sys.executable, "src/05_bankroll.py"]),
     ]
+    # Keep applying the 3-day Odds API scores if the historical scan fails.
+    soft_fail_steps = {"settle_historical"}
 
     for step_name, cmd in steps:
         result = run_step(step_name, cmd, cfg, logger)
         if not result.ok:
+            if step_name in soft_fail_steps:
+                logger.error(
+                    "EOD step [%s] failed (%s) — continuing so API settlements still apply",
+                    step_name,
+                    result.error,
+                )
+                continue
             logger.error("EOD pipeline stopped after failed step [%s]", step_name)
             return False
 

@@ -37,10 +37,25 @@ class Settings:
     )
     sackmann_local_dir: Path = data_dir / "tennis_atp"
     # Live-updated ATP match CSVs (Sackmann-compatible schema, minor extras).
+    # GitHub TML-Database/2026.csv froze in January; stats.tennismylife.org
+    # keeps the current season (Paris Masters / ATP Finals landed 2026-12-09).
     tml_raw_base_url: str = os.getenv(
         "TML_RAW_BASE_URL",
-        "https://raw.githubusercontent.com/Tennismylife/TML-Database/master",
+        "https://stats.tennismylife.org/data",
     ).strip().rstrip("/")
+    tml_raw_base_urls: tuple[str, ...] = tuple(
+        u.strip().rstrip("/")
+        for u in os.getenv(
+            "TML_RAW_BASE_URLS",
+            ",".join(
+                [
+                    "https://stats.tennismylife.org/data",
+                    "https://raw.githubusercontent.com/Tennismylife/TML-Database/master",
+                ]
+            ),
+        ).split(",")
+        if u.strip()
+    )
     tml_overlay_years: int = int(os.getenv("TML_OVERLAY_YEARS", "3"))
     kaggle_dataset: str = "dissfya/atp-tennis-2000-2023daily-pull"
     kaggle_download_dir: Path = data_dir / "kaggle_download"

@@ -8,6 +8,7 @@ can be expired (void, no bankroll impact).
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -20,6 +21,10 @@ if str(ROOT) not in sys.path:
 from config import settings
 from src.storage import TABLE_MAP, bootstrap_sqlite_from_csv, export_csv, read_frame, use_sqlite_storage, write_frame
 from src.utils import clean_player_name
+
+# TML/Sackmann tourney_date is often the Monday of the event. A Masters or
+# ATP Finals week runs about 7 days past that date, so ±2 missed later rounds.
+DEFAULT_DAY_WINDOW = 8
 
 
 def _print(msg: str) -> None:
@@ -108,11 +113,93 @@ def _bet_day(row: pd.Series) -> pd.Timestamp | None:
     return None
 
 
+_ABBREV_NAME_RE = re.compile(r"^(?P<last>.+?)\s+(?P<initials>(?:[A-Za-z]\.){1,3})$")
+
+
+def _name_tokens(value: str | float | None) -> list[str]:
+    return [part for part in clean_player_name(value).split() if part]
+
+
+def _abbrev_parts(value: str | float | None) -> tuple[list[str], list[str]] | None:
+    """Split a tennis-data name like 'Auger-Aliassime F.' or 'Cerundolo J.M.'."""
+    text = re.sub(r"\s+", " ", str(value or "").strip())
+    match = _ABBREV_NAME_RE.match(text)
+    if match is None:
+        return None
+    last = _name_tokens(match.group("last"))
+    initials = [char.lower() for char in match.group("initials") if char.isalpha()]
+    if not last or not initials:
+        return None
+    return last, initials
+
+
+def _same_player(left: str | float | None, right: str | float | None) -> bool:
+    """True when a full Odds API name and a 'Last F.' master name are the same player."""
+    cleaned_left = clean_player_name(left)
+    cleaned_right = clean_player_name(right)
+    if not cleaned_left or not cleaned_right:
+        return False
+    if cleaned_left == cleaned_right:
+        return True
+    for raw, other in ((left, right), (right, left)):
+        parsed = _abbrev_parts(raw)
+        if parsed is None:
+            continue
+        last, initials = parsed
+        tokens = _name_tokens(other)
+        if len(tokens) <= len(last):
+            continue
+        if tokens[-len(last) :] != last:
+            continue
+        given = tokens[: -len(last)]
+        if len(initials) > len(given):
+            continue
+        if all(name.startswith(initial) for name, initial in zip(given, initials)):
+            return True
+    return False
+
+
+def _same_pair(
+    bet_on: str | float | None,
+    opponent: str | float | None,
+    winner: str | float | None,
+    loser: str | float | None,
+) -> bool:
+    return (
+        _same_player(bet_on, winner) and _same_player(opponent, loser)
+    ) or (
+        _same_player(bet_on, loser) and _same_player(opponent, winner)
+    )
+
+
+def _open_bet_day_bounds(
+    open_bets: pd.DataFrame, day_window: int
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    """Inclusive master-match window around open bets. None when no bet has a date.
+
+    The upper bound is the end of the last calendar day so a dated match later
+    that day is not dropped by a midnight comparison.
+    """
+    if open_bets.empty:
+        return None
+    days: list[pd.Timestamp] = []
+    for _, row in open_bets.iterrows():
+        day = _bet_day(row)
+        if day is not None:
+            days.append(day)
+    if not days:
+        return None
+    window = pd.Timedelta(days=max(int(day_window), 0))
+    start = (min(days) - window).normalize()
+    end = (max(days) + window).normalize() + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    return start, end
+
+
 def resolve_open_bets_from_master(
     open_bets: pd.DataFrame,
     master: pd.DataFrame,
     *,
-    day_window: int = 2,
+    day_window: int = DEFAULT_DAY_WINDOW,
 ) -> pd.DataFrame:
     if open_bets.empty or master.empty:
         return pd.DataFrame()
@@ -128,47 +215,41 @@ def resolve_open_bets_from_master(
     if active.empty:
         return pd.DataFrame()
 
-    # Index master by player pair for speed
-    master = master.copy()
-    master["pair"] = master.apply(lambda r: tuple(sorted([r["w"], r["l"]])), axis=1)
-    by_pair: dict[tuple[str, str], pd.DataFrame] = {
-        pair: grp for pair, grp in master.groupby("pair", sort=False)
-    }
-
     rows: list[dict[str, object]] = []
     for _, bet in active.iterrows():
-        on = clean_player_name(bet.get("bet_on"))
-        opp = clean_player_name(bet.get("opponent"))
-        if not on or not opp:
-            # try parse "A vs B"
+        on_raw = str(bet.get("bet_on") or "").strip()
+        opp_raw = str(bet.get("opponent") or "").strip()
+        if not on_raw or not opp_raw:
             match = str(bet.get("match", ""))
             if " vs " in match.lower():
                 parts = match.split(" vs ")
                 if len(parts) == 2:
-                    on = on or clean_player_name(parts[0])
-                    opp = opp or clean_player_name(parts[1])
-        if not on or not opp:
+                    on_raw = on_raw or parts[0].strip()
+                    opp_raw = opp_raw or parts[1].strip()
+        if not _name_tokens(on_raw) or not _name_tokens(opp_raw):
             continue
 
         day = _bet_day(bet)
         if day is None:
             continue
 
-        pair = tuple(sorted([on, opp]))
-        candidates = by_pair.get(pair)
-        if candidates is None or candidates.empty:
-            continue
-
         lo = day - pd.Timedelta(days=day_window)
         hi = day + pd.Timedelta(days=day_window)
-        window = candidates[(candidates["day"] >= lo) & (candidates["day"] <= hi)]
+        window = master[(master["day"] >= lo) & (master["day"] <= hi)]
         if window.empty:
             continue
-        # Prefer closest day
-        window = window.assign(_dist=(window["day"] - day).abs())
-        hit = window.sort_values("_dist").iloc[0]
+        matched_rows = [
+            row
+            for row in window.to_dict(orient="records")
+            if _same_pair(on_raw, opp_raw, row.get("winner_name"), row.get("loser_name"))
+        ]
+        if not matched_rows:
+            continue
+        matched = pd.DataFrame(matched_rows)
+        matched = matched.assign(_dist=(pd.to_datetime(matched["day"]) - day).abs())
+        hit = matched.sort_values("_dist").iloc[0]
         winner = str(hit["winner_name"])
-        won = clean_player_name(winner) == on
+        won = _same_player(on_raw, winner)
         stake = float(pd.to_numeric(bet.get("stake"), errors="coerce") or 0.0)
         odds = float(pd.to_numeric(bet.get("odds"), errors="coerce") or 0.0)
         payout = round(stake * odds, 2) if won and odds > 1 else 0.0
@@ -197,8 +278,14 @@ def expire_stale_open_bets(
     *,
     older_than_days: int = 14,
     expire_parlays: bool = True,
+    covered_through: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, int]:
-    """Mark unresolvable old open bets as expired (void). Returns (open_remaining, n_expired)."""
+    """Mark unresolvable old open bets as expired (void). Returns (open_remaining, n_expired).
+
+    When covered_through is set, a bet is kept if the master file has not moved
+    at least older_than_days past that bet. Results often land in master_matches
+    a few days late; voiding them on age alone drops bets the file cannot see yet.
+    """
     if open_bets.empty:
         return open_bets, 0
 
@@ -220,6 +307,16 @@ def expire_stale_open_bets(
     expire_mask = is_open & (age_days.fillna(0) >= older_than_days)
     if expire_parlays:
         expire_mask = expire_mask | (is_open & is_parlay & (age_days.fillna(0) >= 3))
+
+    if covered_through is not None and bool(expire_mask.any()):
+        covered_day = pd.Timestamp(covered_through)
+        if covered_day.tzinfo is not None:
+            covered_day = covered_day.tz_convert(None)
+        covered_day = covered_day.normalize()
+        cutoff = covered_day - pd.Timedelta(days=max(int(older_than_days), 0))
+        bet_days = df.apply(_bet_day, axis=1)
+        still_inside_coverage_lag = bet_days.isna() | (bet_days > cutoff)
+        expire_mask = expire_mask & ~still_inside_coverage_lag
 
     n = int(expire_mask.sum())
     if n == 0:
@@ -251,7 +348,7 @@ def append_settled(resolved: pd.DataFrame, settled_path: Path) -> pd.DataFrame:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Historical open-bet settlement from master_matches")
-    parser.add_argument("--day-window", type=int, default=2)
+    parser.add_argument("--day-window", type=int, default=DEFAULT_DAY_WINDOW)
     # 5 days keeps current/recent slate but clears stuck opens the API never resolved.
     parser.add_argument("--expire-days", type=int, default=5)
     parser.add_argument("--no-expire", action="store_true")
@@ -266,7 +363,18 @@ def main() -> None:
     open_bets = _load_dataset(open_path, "open_bets")
     _print(f"Open bets loaded: {len(open_bets)}")
 
-    master = _load_master_index(settings.master_matches_path)
+    bounds = _open_bet_day_bounds(open_bets, args.day_window)
+    if bounds is None:
+        master = pd.DataFrame()
+        _print("No open-bet dates; skipped master match load")
+    else:
+        min_day, max_day = bounds
+        _print(f"Master window {min_day.date()} .. {max_day.date()}")
+        master = _load_master_index(
+            settings.master_matches_path,
+            min_day=min_day,
+            max_day=max_day,
+        )
     _print(f"Master match index rows: {len(master)}")
 
     resolved = resolve_open_bets_from_master(open_bets, master, day_window=args.day_window)
@@ -293,12 +401,32 @@ def main() -> None:
         mod.write_daily_accuracy(settings.bankroll_path)
         _print("Bankroll ledger updated from historical settlements")
 
-    if not args.no_expire:
-        open_bets = _load_dataset(open_path, "open_bets")
-        remaining, n_exp = expire_stale_open_bets(open_bets, older_than_days=args.expire_days)
-        if n_exp:
-            _save_dataset(remaining, open_path, "open_bets")
-            _print(f"Expired stale/unresolvable open bets: {n_exp} (remaining open={len(remaining)})")
+    if args.no_expire:
+        return
+    if master.empty or "match_date" not in master.columns:
+        _print("Skipped expire; master match index is empty")
+        return
+    covered_through = pd.to_datetime(master["match_date"], errors="coerce").max()
+    cutoff = pd.Timestamp(covered_through).normalize() - pd.Timedelta(days=args.expire_days)
+    _print(
+        f"Master coverage through {pd.Timestamp(covered_through).date()}; "
+        f"expire unmatched bets on or before {cutoff.date()}"
+    )
+    open_bets = _load_dataset(open_path, "open_bets")
+    remaining, n_exp = expire_stale_open_bets(
+        open_bets,
+        older_than_days=args.expire_days,
+        covered_through=covered_through,
+    )
+    if n_exp:
+        expired_ids = set(remaining["bet_id"].astype(str)) if "bet_id" in remaining.columns else set()
+        expired = open_bets[~open_bets["bet_id"].astype(str).isin(expired_ids)]
+        for _, row in expired.iterrows():
+            _print(
+                f"Expired {row.get('commence_time')} {row.get('bet_on')} vs {row.get('opponent')}"
+            )
+        _save_dataset(remaining, open_path, "open_bets")
+        _print(f"Expired stale/unresolvable open bets: {n_exp} (remaining open={len(remaining)})")
 
 
 if __name__ == "__main__":

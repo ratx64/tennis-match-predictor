@@ -168,15 +168,32 @@ def _git_clone(url: str, local: Path) -> None:
         subprocess.run(["git", "clone", "--depth", "1", url, str(local)], check=True)
 
 
+def _tml_candidate_bases() -> list[str]:
+    bases: list[str] = []
+    extra = getattr(settings, "tml_raw_base_urls", ())
+    for url in (settings.tml_raw_base_url, *extra):
+        cleaned = str(url or "").strip().rstrip("/")
+        if cleaned and cleaned not in bases:
+            bases.append(cleaned)
+    return bases
+
+
+def _tml_row_count(text: str) -> int:
+    return max(text.count("\n") - 1, 0)
+
+
 def _sync_tml_year_overlays() -> int:
     """
     Download recent year CSVs from TennisMyLife (live Sackmann-compatible data).
 
     Jeff Sackmann's tennis_atp repo is gone from GitHub; TML keeps yearly files
     updated. We write them as atp_matches_YYYY.csv next to historical files.
+
+    Prefer stats.tennismylife.org (current season) over the GitHub mirror, which
+    can freeze mid-year. Never replace a local year file with a shorter download.
     """
-    base = settings.tml_raw_base_url
-    if not base:
+    bases = _tml_candidate_bases()
+    if not bases:
         return 0
 
     local = settings.sackmann_local_dir
@@ -186,22 +203,53 @@ def _sync_tml_year_overlays() -> int:
     updated = 0
 
     for year in years:
-        url = f"{base}/{year}.csv"
         dest = local / f"atp_matches_{year}.csv"
-        try:
-            _print(f"Overlay TML year {year}: {url}")
-            response = requests.get(url, timeout=60)
-            if response.status_code == 404:
-                _print(f"TML year {year} not published yet (404)")
+        best_text: str | None = None
+        best_rows = -1
+        best_url = ""
+        last_error: Exception | None = None
+
+        for base in bases:
+            url = f"{base}/{year}.csv"
+            try:
+                _print(f"Overlay TML year {year}: {url}")
+                response = requests.get(url, timeout=60)
+                if response.status_code == 404:
+                    _print(f"TML year {year} not published yet at {base} (404)")
+                    continue
+                response.raise_for_status()
+                text = response.text
+                header = text.splitlines()[0] if text else ""
+                if "tourney_date" not in header or "winner_name" not in header:
+                    raise RuntimeError(f"Unexpected TML header for {year} from {base}")
+                rows = _tml_row_count(text)
+                if rows > best_rows:
+                    best_text = text
+                    best_rows = rows
+                    best_url = url
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                _print(f"TML overlay candidate skipped for {year} ({base}): {exc}")
+
+        if best_text is None:
+            _print(f"TML overlay skipped for {year}: {last_error or 'no candidate succeeded'}")
+            continue
+
+        if dest.exists():
+            try:
+                existing_rows = _tml_row_count(dest.read_text(encoding="utf-8", errors="replace"))
+            except Exception:  # noqa: BLE001
+                existing_rows = -1
+            if existing_rows > best_rows:
+                _print(
+                    f"TML overlay kept local {dest.name} ({existing_rows} rows) "
+                    f"over shorter download ({best_rows} rows from {best_url})"
+                )
                 continue
-            response.raise_for_status()
-            text = response.text
-            if "tourney_date" not in text.splitlines()[0]:
-                raise RuntimeError(f"Unexpected TML header for {year}")
-            dest.write_text(text, encoding="utf-8")
-            updated += 1
-        except Exception as exc:  # noqa: BLE001
-            _print(f"TML overlay skipped for {year}: {exc}")
+
+        dest.write_text(best_text, encoding="utf-8")
+        _print(f"TML overlay wrote {dest.name}: {best_rows} rows from {best_url}")
+        updated += 1
 
     return updated
 

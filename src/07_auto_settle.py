@@ -292,6 +292,7 @@ def main() -> None:
     # Bound the master CSV load to open-bet dates so a 200MB file cannot OOM the host.
     try:
         from src.settle_historical import (
+            DEFAULT_DAY_WINDOW,
             _bet_day,
             _load_master_index,
             resolve_open_bets_from_master,
@@ -304,7 +305,7 @@ def main() -> None:
         if not active_now.empty and "event_id" in active_now.columns:
             active_now = active_now[active_now["event_id"].astype(str).ne("PARLAY")]
 
-        day_window = 2
+        day_window = DEFAULT_DAY_WINDOW
         bet_days = []
         if not active_now.empty:
             for _, row in active_now.iterrows():
