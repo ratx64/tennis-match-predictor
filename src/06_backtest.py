@@ -303,7 +303,11 @@ def build_decisions(pred_df: pd.DataFrame) -> pd.DataFrame:
     d["won"] = np.where(d["pick_side"] == "p1", d["target"].astype(int) == 1, d["target"].astype(int) == 0)
     d["pnl_unit"] = np.where(d["won"], d["chosen_odds"] - 1.0, -1.0)
 
-    return d
+    if "match_id" in d.columns:
+        d = d.sort_values(["match_id", "our_prob"], ascending=[True, False])
+        d = d.drop_duplicates(subset=["match_id"], keep="first")
+
+    return d.reset_index(drop=True)
 
 
 def _max_drawdown(curve: pd.Series) -> float:

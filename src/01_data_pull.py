@@ -19,6 +19,9 @@ from config import settings
 from src.utils import (
     clean_player_name,
     ensure_project_dirs,
+    identity_match_key,
+    identity_match_keys,
+    is_atp_singles_sport_key,
     match_key,
     parse_date,
     redact_secrets,
@@ -470,6 +473,7 @@ def _load_sackmann_matches() -> pd.DataFrame:
         "tourney_name",
         "tourney_level",
         "match_num",
+        "score",
     }
 
     chunks: list[pd.DataFrame] = []
@@ -628,64 +632,127 @@ def _load_kaggle_matches() -> pd.DataFrame:
     return kaggle
 
 
+_ODDS_OVERLAY_COLS = ("best_odds_w", "best_odds_l", "fair_prob_w", "fair_prob_l")
+
+
+def _attach_identity_key(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["identity_key"] = [
+        identity_match_key(date, winner, loser)
+        for date, winner, loser in zip(out["match_date"], out["winner_name"], out["loser_name"])
+    ]
+    return out
+
+
+def _odds_lookup_table(df: pd.DataFrame) -> dict[str, dict[str, float]]:
+    """Map every identity candidate key to a two-way odds record."""
+    table: dict[str, dict[str, float]] = {}
+    if df.empty or "best_odds_w" not in df.columns:
+        return table
+    for col in _ODDS_OVERLAY_COLS:
+        if col not in df.columns:
+            df = df.copy()
+            df[col] = np.nan
+    for date, winner, loser, ow, ol, fw, fl in zip(
+        df["match_date"],
+        df["winner_name"],
+        df["loser_name"],
+        pd.to_numeric(df["best_odds_w"], errors="coerce"),
+        pd.to_numeric(df["best_odds_l"], errors="coerce"),
+        pd.to_numeric(df["fair_prob_w"], errors="coerce"),
+        pd.to_numeric(df["fair_prob_l"], errors="coerce"),
+    ):
+        if not np.isfinite(ow) or not np.isfinite(ol):
+            continue
+        rec = {
+            "best_odds_w": float(ow),
+            "best_odds_l": float(ol),
+            "fair_prob_w": float(fw) if np.isfinite(fw) else float("nan"),
+            "fair_prob_l": float(fl) if np.isfinite(fl) else float("nan"),
+        }
+        for key in identity_match_keys(date, winner, loser):
+            table.setdefault(key, rec)
+    return table
+
+
+def _apply_odds_lookup(base: pd.DataFrame, table: dict[str, dict[str, float]]) -> pd.DataFrame:
+    if not table or base.empty:
+        return base
+    out = base
+    hits = np.zeros(len(out), dtype=bool)
+    values = {col: np.full(len(out), np.nan, dtype=np.float64) for col in _ODDS_OVERLAY_COLS}
+    for i, (date, winner, loser) in enumerate(
+        zip(out["match_date"], out["winner_name"], out["loser_name"])
+    ):
+        rec = None
+        for key in identity_match_keys(date, winner, loser):
+            rec = table.get(key)
+            if rec is not None:
+                break
+        if rec is None:
+            continue
+        hits[i] = True
+        for col in _ODDS_OVERLAY_COLS:
+            values[col][i] = rec[col]
+    for col in _ODDS_OVERLAY_COLS:
+        if col not in out.columns:
+            out[col] = np.nan
+        existing = pd.to_numeric(out[col], errors="coerce").to_numpy()
+        out[col] = np.where(np.isfinite(existing), existing, values[col])
+    _print(f"Odds lookup matched {int(hits.sum())} skeleton rows")
+    return out
+
+
 def merge_historical() -> pd.DataFrame:
     atp = _load_sackmann_matches()
     kaggle = _load_kaggle_matches()
 
-    frames = []
-    if not atp.empty:
-        frames.append(atp)
-    if not kaggle.empty:
-        frames.append(kaggle)
-
-    if not frames:
+    if atp.empty and kaggle.empty:
         raise RuntimeError("No historical rows loaded from Sackmann or Kaggle")
 
-    combined = pd.concat(frames, ignore_index=True)
-    combined["match_date"] = pd.to_datetime(combined["match_date"], errors="coerce")
-    combined = combined.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+    # Sackmann is the match skeleton (serve/return/age/hand). Kaggle Last F. rows
+    # are odds overlays, not a second Elo identity.
+    base = atp.copy() if not atp.empty else kaggle.copy()
+    base["match_date"] = pd.to_datetime(base["match_date"], errors="coerce")
+    base = base.dropna(subset=["match_date", "winner_name", "loser_name"]).copy()
+    base = _attach_identity_key(base)
+    for col in _ODDS_OVERLAY_COLS:
+        if col not in base.columns:
+            base[col] = np.nan
 
-    combined["join_key"] = combined.apply(
-        lambda r: match_key(r["match_date"], r["winner_name"], r["loser_name"]),
-        axis=1,
-    )
-    combined = combined.sort_values(["match_date", "source"]).drop_duplicates(subset=["join_key"], keep="last")
-
+    n_before = int(pd.to_numeric(base["best_odds_w"], errors="coerce").notna().sum())
+    lookup: dict[str, dict[str, float]] = {}
+    if not kaggle.empty:
+        lookup.update(_odds_lookup_table(kaggle))
     odds_path = settings.data_dir / "tennis_data_uk.csv"
     if odds_path.exists():
-        odds = pd.read_csv(odds_path)
-        if "join_key" not in odds.columns:
-            odds["join_key"] = odds.apply(
-                lambda r: match_key(r.get("match_date"), r.get("winner_name"), r.get("loser_name")),
-                axis=1,
-            )
-        odds_cols = [
-            "join_key",
-            "best_odds_w",
-            "best_odds_l",
-            "fair_prob_w",
-            "fair_prob_l",
-            "source_sheet",
-        ]
-        odds_keep = [c for c in odds_cols if c in odds.columns]
-        combined = combined.merge(odds[odds_keep], on="join_key", how="left", suffixes=("", "_odds"))
+        try:
+            uk = pd.read_csv(odds_path)
+        except Exception as exc:  # noqa: BLE001
+            _print(f"tennis-data overlay skipped: {_redact_exc(exc)}")
+            uk = pd.DataFrame()
+        if not uk.empty:
+            if "match_date" in uk.columns:
+                uk["match_date"] = pd.to_datetime(uk["match_date"], errors="coerce")
+            lookup.update(_odds_lookup_table(uk))
 
-        # If historical odds already exist from Kaggle, only overwrite missing values with tennis-data.
-        for col in ["best_odds_w", "best_odds_l", "fair_prob_w", "fair_prob_l"]:
-            odds_col = f"{col}_odds"
-            if odds_col in combined.columns:
-                combined[col] = combined[col].combine_first(combined[odds_col])
-                combined = combined.drop(columns=[odds_col])
+    if lookup:
+        _print(f"Odds lookup keys: {len(lookup)}")
+        base = _apply_odds_lookup(base, lookup)
 
-        if "source_sheet" in combined.columns and "source_sheet_odds" in combined.columns:
-            combined["source_sheet"] = combined["source_sheet"].combine_first(combined["source_sheet_odds"])
-            combined = combined.drop(columns=["source_sheet_odds"])
+    n_after = int(pd.to_numeric(base["best_odds_w"], errors="coerce").notna().sum())
+    _print(f"Odds overlay onto Sackmann skeleton: {n_before} -> {n_after} rows with best_odds_w")
 
-    combined = combined.sort_values("match_date").reset_index(drop=True)
+    # Keep exact-date match_key for downstream settlers that still use it.
+    base["join_key"] = [
+        match_key(date, winner, loser)
+        for date, winner, loser in zip(base["match_date"], base["winner_name"], base["loser_name"])
+    ]
+    base = base.sort_values("match_date").reset_index(drop=True)
     settings.master_matches_path.parent.mkdir(parents=True, exist_ok=True)
-    combined.to_csv(settings.master_matches_path, index=False)
-    _print(f"Saved master matches: {len(combined)} rows -> {settings.master_matches_path}")
-    return combined
+    base.to_csv(settings.master_matches_path, index=False)
+    _print(f"Saved master matches: {len(base)} rows -> {settings.master_matches_path}")
+    return base
 
 
 def scrape_upcoming_with_odds() -> pd.DataFrame:
@@ -761,6 +828,9 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
     _print(f"Pulling odds for {len(sport_keys)} sport key(s): {', '.join(sport_keys)}")
 
     for sport in sport_keys:
+        if not is_atp_singles_sport_key(sport):
+            _print(f"Skipping non-ATP-singles sport key: {sport}")
+            continue
         if not client.can_request(purpose="odds", need=1):
             _print(f"Stopping odds pulls early — budget exhausted ({describe_budget(client)})")
             break

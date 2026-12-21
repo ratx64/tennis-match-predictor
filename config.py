@@ -79,8 +79,8 @@ class Settings:
 
     odds_api_key: str = os.getenv("ODDS_API_KEY", "").strip()
     odds_api_base: str = "https://api.the-odds-api.com/v4"
-    # Empty default = auto-pick a small set of *active* tennis keys from /sports.
-    # Set ODDS_SPORTS=tennis_atp_us_open,tennis_wta_us_open to pin exact keys.
+    # Empty default = auto-pick a small set of *active* ATP singles keys from /sports.
+    # WTA/doubles/outrights are dropped. Pin with ODDS_SPORTS=tennis_atp_us_open.
     odds_sports: tuple[str, ...] = tuple(
         s.strip()
         for s in os.getenv("ODDS_SPORTS", "").split(",")

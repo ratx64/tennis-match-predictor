@@ -82,8 +82,14 @@ def _winner_from_event(event: dict[str, object]) -> str | None:
                 scored_rows.append((name, score))
 
         if len(scored_rows) >= 2:
+            sets_won = [score for _, score in scored_rows[:2]]
+            # Completed BO3/BO5 requires 2 (or 3) sets. A 1-0 score on a
+            # completed event is a walkover or set-1 retirement — void it
+            # rather than grading the retiring player as the winner.
+            if max(sets_won) < 2:
+                return None
             scored_rows.sort(key=lambda x: x[1], reverse=True)
-            if len(scored_rows) == 2 and scored_rows[0][1] == scored_rows[1][1]:
+            if scored_rows[0][1] == scored_rows[1][1]:
                 return None
             return scored_rows[0][0]
 
@@ -198,14 +204,21 @@ def auto_build_settled(
             continue
 
         completed, winner = rec
-        if not completed or not winner:
+        if not completed:
             continue
 
         bet_on = str(bet.get("bet_on", ""))
-        won = clean_player_name(winner) == clean_player_name(bet_on)
         stake = float(pd.to_numeric(bet.get("stake"), errors="coerce") or 0.0)
         odds = float(pd.to_numeric(bet.get("odds"), errors="coerce") or 0.0)
-        payout = round(stake * odds, 2) if won and odds > 1 else 0.0
+        if not winner:
+            result = "void"
+            payout = round(stake, 2)
+            winner_name = ""
+        else:
+            won = clean_player_name(winner) == clean_player_name(bet_on)
+            result = "win" if won else "loss"
+            payout = round(stake * odds, 2) if won and odds > 1 else 0.0
+            winner_name = winner
 
         rows.append(
             {
@@ -214,8 +227,8 @@ def auto_build_settled(
                 "sport_key": str(bet.get("sport_key")),
                 "bet_date": str(bet.get("bet_date", "")),
                 "commence_time": str(bet.get("commence_time", "")),
-                "winner": winner,
-                "result": "win" if won else "loss",
+                "winner": winner_name,
+                "result": result,
                 "payout": payout,
                 "resolved_at": pd.Timestamp.now("UTC").isoformat(),
                 "source": "odds_api_scores",

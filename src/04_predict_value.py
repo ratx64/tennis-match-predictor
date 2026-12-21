@@ -18,6 +18,7 @@ from src.utils import (
     calculate_kelly_stake,
     clean_player_name,
     get_current_bankroll,
+    is_atp_singles_sport_key,
     normalize_surface,
     remove_vig_two_way,
     surface_from_sport_key,
@@ -126,7 +127,52 @@ def load_upcoming(path: Path) -> pd.DataFrame:
     df = df.dropna(subset=["p1", "p2", "p1_best_odds", "p2_best_odds"]).copy()
     df = df[df["p1_best_odds"] > 1].copy()
     df = df[df["p2_best_odds"] > 1].copy()
+    if "sport_key" in df.columns:
+        before = len(df)
+        df = df[df["sport_key"].map(is_atp_singles_sport_key)].copy()
+        dropped = before - len(df)
+        if dropped:
+            _print(f"Dropped {dropped} non-ATP-singles upcoming rows")
     return df.reset_index(drop=True)
+
+
+def load_surface_elo(path: Path) -> dict:
+    import pickle
+
+    if not path.exists():
+        return {}
+    try:
+        with path.open("rb") as handle:
+            payload = pickle.load(handle)
+    except Exception:  # noqa: BLE001
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def overlay_post_match_elo(
+    state: dict[str, object],
+    elo_payload: dict,
+    surface: str,
+) -> dict[str, object]:
+    """Prefer post-match pickle Elo over the pre-match tail in player_surface_state."""
+    if not elo_payload:
+        return state
+    player = str(state.get("player_clean") or "")
+    if not player:
+        return state
+    overall = elo_payload.get("_overall") or {}
+    surf_map = elo_payload.get(surface) or {}
+    if player in surf_map:
+        state["pre_surface_elo"] = float(surf_map[player])
+    if player in overall:
+        state["pre_overall_elo"] = float(overall[player])
+    try:
+        state["pre_blended_elo"] = 0.5 * float(state["pre_surface_elo"]) + 0.5 * float(
+            state["pre_overall_elo"]
+        )
+    except (TypeError, ValueError):
+        pass
+    return state
 
 
 def load_player_state(path: Path) -> pd.DataFrame:
@@ -175,6 +221,7 @@ def resolve_player_state(player: str, surface: str, state_df: pd.DataFrame) -> d
         out = dict(DEFAULT_STATE)
         out["player"] = player
         out["player_clean"] = player_clean
+        out["unresolved"] = True
         return out
 
     row = candidate.sort_values("match_date").iloc[-1].to_dict()
@@ -182,6 +229,7 @@ def resolve_player_state(player: str, surface: str, state_df: pd.DataFrame) -> d
     merged.update(row)
     merged["player"] = player
     merged["player_clean"] = player_clean
+    merged["unresolved"] = False
     return merged
 
 
@@ -189,8 +237,10 @@ def build_feature_rows(
     upcoming_df: pd.DataFrame,
     state_df: pd.DataFrame,
     h2h_lookup: dict[tuple[str, str], dict[str, int]],
+    elo_payload: dict | None = None,
 ) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
+    elo_payload = elo_payload or {}
 
     for _, match in upcoming_df.iterrows():
         p1 = str(match["p1"])
@@ -198,8 +248,12 @@ def build_feature_rows(
         surface = normalize_surface(match.get("surface", "Hard"))
         commence = pd.to_datetime(match.get("commence_time"), errors="coerce")
 
-        s1 = resolve_player_state(p1, surface, state_df)
-        s2 = resolve_player_state(p2, surface, state_df)
+        s1 = overlay_post_match_elo(
+            resolve_player_state(p1, surface, state_df), elo_payload, surface
+        )
+        s2 = overlay_post_match_elo(
+            resolve_player_state(p2, surface, state_df), elo_payload, surface
+        )
 
         p1_clean = s1["player_clean"]
         p2_clean = s2["player_clean"]
@@ -245,6 +299,8 @@ def build_feature_rows(
                 "rolling_bp_conv_diff": float(s1["rolling_bp_conv_20"] - s2["rolling_bp_conv_20"]),
                 "h2h_diff": h2h_diff,
                 "fatigue_diff": float(ds1 - ds2),
+                "p1_unresolved": bool(s1.get("unresolved")),
+                "p2_unresolved": bool(s2.get("unresolved")),
             }
         )
 
@@ -295,6 +351,11 @@ def generate_bets(
         if edge < min_edge:
             continue
         if not (min_odds <= odds <= max_odds):
+            continue
+        if bool(row.get("p1_unresolved")) or bool(row.get("p2_unresolved")):
+            continue
+        sport_key = str(row.get("sport_key") or "")
+        if sport_key and not is_atp_singles_sport_key(sport_key):
             continue
 
         stake = calculate_kelly_stake(
@@ -426,8 +487,9 @@ def main() -> None:
 
     state_df = load_player_state(Path(args.state))
     h2h_lookup = build_h2h_lookup(Path(args.master))
+    elo_payload = load_surface_elo(settings.surface_elo_path)
 
-    scored = build_feature_rows(upcoming, state_df, h2h_lookup)
+    scored = build_feature_rows(upcoming, state_df, h2h_lookup, elo_payload=elo_payload)
 
     # Market fair P(p1) for residual/blend path
     market_fair = []

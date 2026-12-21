@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import hashlib
 import os
 import pickle
 import sys
@@ -16,7 +17,12 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 from config import settings
-from src.utils import clean_player_name, normalize_surface
+from src.utils import (
+    clean_player_name,
+    is_atp_tour_level,
+    is_futures_level,
+    normalize_surface,
+)
 
 MODEL_FEATURE_COLUMNS = [
     "surface_elo_diff",
@@ -101,6 +107,10 @@ _MASTER_KEEP_COLS = [
     "source",
     "tourney_level",
     "tourney_name",
+    "round",
+    "match_num",
+    "score",
+    "best_of",
 ]
 
 
@@ -155,6 +165,31 @@ def load_master(path: Path, since_year: int | None = None) -> pd.DataFrame:
 
     df["winner_clean"] = df["winner_name"].map(clean_player_name)
     df["loser_clean"] = df["loser_name"].map(clean_player_name)
+
+    round_rank = {
+        "R128": 1,
+        "R64": 2,
+        "R32": 3,
+        "R16": 4,
+        "QF": 5,
+        "Q": 5,
+        "SF": 6,
+        "F": 7,
+        "RR": 3,
+        "BR": 6,
+    }
+    if "round" in df.columns:
+        df["_round_rank"] = (
+            df["round"].astype(str).str.strip().str.upper().map(round_rank).fillna(4)
+        )
+    else:
+        df["_round_rank"] = 4
+    if "match_num" in df.columns:
+        df["match_num"] = pd.to_numeric(df["match_num"], errors="coerce").fillna(0)
+    else:
+        df["match_num"] = 0
+    df = df.sort_values(["match_date", "_round_rank", "match_num"]).reset_index(drop=True)
+    df = df.drop(columns=["_round_rank"])
     return df
 
 
@@ -405,9 +440,26 @@ def build_model_table(master: pd.DataFrame, long_df: pd.DataFrame) -> pd.DataFra
         }
 
     records: list[dict[str, object]] = []
+    skipped_tier = 0
     for _, row in merged.iterrows():
-        records.append(_row("w", "l", 1, row))
-        records.append(_row("l", "w", 0, row))
+        has_odds = np.isfinite(_to_float(row.get("best_odds_w"))) and np.isfinite(
+            _to_float(row.get("best_odds_l"))
+        )
+        level = row.get("tourney_level") if "tourney_level" in merged.columns else None
+        tour_ok = is_atp_tour_level(level) or (
+            has_odds and (level is None or str(level).strip().lower() in {"", "nan", "none"})
+        )
+        if not tour_ok or not has_odds:
+            skipped_tier += 1
+            continue
+        token = f"{int(row['match_id'])}|{row['match_date']}"
+        use_winner_as_p1 = int(hashlib.md5(token.encode("utf-8")).hexdigest(), 16) % 2 == 0
+        if use_winner_as_p1:
+            records.append(_row("w", "l", 1, row))
+        else:
+            records.append(_row("l", "w", 0, row))
+    if skipped_tier:
+        _print(f"Dropped {skipped_tier} non-ATP-tour or no-odds rows from model table")
 
     if not records:
         return pd.DataFrame(columns=MODEL_TABLE_COLUMNS)
@@ -434,7 +486,37 @@ def build_model_table(master: pd.DataFrame, long_df: pd.DataFrame) -> pd.DataFra
     return model_df
 
 
-def build_player_state(long_df: pd.DataFrame) -> pd.DataFrame:
+def _overlay_post_match_elo(state: pd.DataFrame, elo_payload: dict | None) -> pd.DataFrame:
+    """Replace pre-match tail Elo with post-match values from the pickle snapshot."""
+    if not elo_payload or state.empty:
+        return state
+    out = state.copy()
+    out["pre_overall_elo"] = pd.to_numeric(out["pre_overall_elo"], errors="coerce").astype("float64")
+    out["pre_surface_elo"] = pd.to_numeric(out["pre_surface_elo"], errors="coerce").astype("float64")
+    out["pre_blended_elo"] = pd.to_numeric(out["pre_blended_elo"], errors="coerce").astype("float64")
+    overall = elo_payload.get("_overall") or {}
+    mapped_overall = out["player_clean"].map(overall)
+    out["pre_overall_elo"] = pd.to_numeric(mapped_overall, errors="coerce").fillna(
+        out["pre_overall_elo"]
+    )
+    for surf, idx in out.groupby("surface", sort=False).groups.items():
+        if str(surf).upper() == "ANY":
+            out.loc[idx, "pre_surface_elo"] = out.loc[idx, "pre_overall_elo"]
+            continue
+        smap = elo_payload.get(surf) or {}
+        mapped = out.loc[idx, "player_clean"].map(smap)
+        out.loc[idx, "pre_surface_elo"] = pd.to_numeric(mapped, errors="coerce").fillna(
+            out.loc[idx, "pre_surface_elo"]
+        )
+    out["pre_blended_elo"] = 0.5 * pd.to_numeric(out["pre_surface_elo"], errors="coerce") + 0.5 * pd.to_numeric(
+        out["pre_overall_elo"], errors="coerce"
+    )
+    return out
+
+
+def build_player_state(
+    long_df: pd.DataFrame, elo_payload: dict | None = None
+) -> pd.DataFrame:
     state_cols = [
         "player",
         "player_clean",
@@ -455,15 +537,35 @@ def build_player_state(long_df: pd.DataFrame) -> pd.DataFrame:
         "days_since_last_match",
     ]
 
+    # Live state must include the last completed match. Training rows still use
+    # shift(1) rolling columns on long_df; this copy does not.
+    post = long_df.copy()
+    g_surf = post.groupby(["player_clean", "surface"], sort=False)
+    post["rolling_win_rate_20"] = g_surf["won"].transform(
+        lambda s: s.rolling(20, min_periods=1).mean()
+    )
+    post["rolling_serve_win_20"] = g_surf["serve_win_pct"].transform(
+        lambda s: s.rolling(20, min_periods=1).mean()
+    )
+    post["rolling_return_win_20"] = g_surf["return_win_pct"].transform(
+        lambda s: s.rolling(20, min_periods=1).mean()
+    )
+    post["rolling_bp_save_20"] = g_surf["bp_save_pct"].transform(
+        lambda s: s.rolling(20, min_periods=1).mean()
+    )
+    post["rolling_bp_conv_20"] = g_surf["bp_conv_pct"].transform(
+        lambda s: s.rolling(20, min_periods=1).mean()
+    )
+
     latest_surface = (
-        long_df.sort_values(["player_clean", "surface", "match_date"])
+        post.sort_values(["player_clean", "surface", "match_date"])
         .groupby(["player_clean", "surface"], as_index=False)
         .tail(1)[state_cols]
         .reset_index(drop=True)
     )
 
     latest_overall = (
-        long_df.sort_values(["player_clean", "match_date"])
+        post.sort_values(["player_clean", "match_date"])
         .groupby("player_clean", as_index=False)
         .tail(1)[state_cols]
         .copy()
@@ -472,7 +574,7 @@ def build_player_state(long_df: pd.DataFrame) -> pd.DataFrame:
     latest_overall["surface"] = "ANY"
 
     state = pd.concat([latest_surface, latest_overall], ignore_index=True)
-    return state
+    return _overlay_post_match_elo(state, elo_payload)
 
 
 def save_surface_elo_pickle(surface_elo_payload: dict[str, dict[str, float]]) -> None:
@@ -498,6 +600,13 @@ def main() -> None:
     if master.empty:
         raise ValueError("master_matches.csv has 0 rows. Re-run src/01_data_pull.py and verify data parsing.")
 
+    if "tourney_level" in master.columns:
+        futures = master["tourney_level"].map(is_futures_level)
+        n_fut = int(futures.fillna(False).sum())
+        if n_fut:
+            master = master.loc[~futures.fillna(False)].copy()
+            _print(f"Dropped {n_fut} ITF/Futures rows from Elo/feature pool")
+
     master, elo_payload = add_pre_match_elo(master)
     gc.collect()
     master = add_pre_match_h2h(master)
@@ -506,7 +615,7 @@ def main() -> None:
     model_df = build_model_table(master, long_df)
     del master
     gc.collect()
-    state_df = build_player_state(long_df)
+    state_df = build_player_state(long_df, elo_payload)
     del long_df
     gc.collect()
 

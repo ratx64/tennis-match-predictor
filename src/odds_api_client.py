@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 import requests
 
 from config import settings
-from src.utils import redact_secrets
+from src.utils import is_atp_singles_sport_key, redact_secrets
 
 UTC = timezone.utc
 
@@ -338,9 +338,7 @@ def list_active_tennis_sport_keys(
         if not isinstance(row, dict):
             continue
         key = str(row.get("key") or "").strip()
-        if not key.startswith("tennis"):
-            continue
-        if key.endswith("_winner") or key.endswith("_outrights"):
+        if not is_atp_singles_sport_key(key):
             continue
         active = bool(row.get("active", True))
         if not active:
@@ -380,8 +378,10 @@ def select_sport_keys_for_odds_pull(
         if configured is not None
         else getattr(settings, "odds_sports", ())
     )
-    configured = tuple(k.strip() for k in configured if str(k).strip())
-    discovered = [k for k in discovered if str(k).strip()]
+    configured = tuple(
+        k.strip() for k in configured if is_atp_singles_sport_key(k)
+    )
+    discovered = [k for k in discovered if is_atp_singles_sport_key(k)]
 
     if configured:
         discovered_set = set(discovered)

@@ -122,6 +122,171 @@ def surface_from_sport_key(sport_key: str | None, fallback: str = "Hard") -> str
     return normalize_surface(fallback)
 
 
+_EXCLUDED_SPORT_TOKENS = (
+    "doubles",
+    "winner",
+    "outright",
+    "exhibition",
+    "legends",
+    "hopman",
+    "intrasquad",
+    "demo",
+)
+
+ATP_TOUR_LEVELS = {"G", "M", "A", "F", "D", "O"}
+_ATP_TOUR_SERIES_TOKENS = (
+    "grand slam",
+    "masters",
+    "atp250",
+    "atp 250",
+    "atp500",
+    "atp 500",
+    "atp finals",
+    "tour finals",
+    "masters cup",
+    "olympic",
+    "davis",
+    "united cup",
+    "next gen",
+)
+_SURNAME_PARTICLES = {
+    "del",
+    "de",
+    "van",
+    "von",
+    "di",
+    "da",
+    "le",
+    "la",
+    "dos",
+    "das",
+    "st",
+    "saint",
+    "mc",
+    "mac",
+}
+
+
+def is_atp_singles_sport_key(sport_key: str | None) -> bool:
+    """True for ATP singles h2h keys. WTA, doubles, and outrights fail closed."""
+    key = str(sport_key or "").strip().lower()
+    if not key.startswith("tennis_atp"):
+        return False
+    return not any(tok in key for tok in _EXCLUDED_SPORT_TOKENS)
+
+
+def is_atp_tour_level(value: object) -> bool:
+    """Sackmann G/M/A/F/D/O or Kaggle Series strings. Challenger/Futures are False."""
+    text = str(value or "").strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return False
+    upper = text.upper()
+    if upper in ATP_TOUR_LEVELS:
+        return True
+    if upper in {"C", "S"}:
+        return False
+    lower = text.lower()
+    if "challenger" in lower or "future" in lower or lower == "itf":
+        return False
+    return any(tok in lower for tok in _ATP_TOUR_SERIES_TOKENS)
+
+
+def is_futures_level(value: object) -> bool:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return False
+    upper = text.upper()
+    if upper == "S":
+        return True
+    lower = text.lower()
+    return "future" in lower or lower == "itf" or "itf " in lower
+
+
+def week_monday(date: object) -> str:
+    """Monday of the tournament week (Sackmann tourney_date convention)."""
+    dt = pd.to_datetime(date, errors="coerce")
+    if pd.isna(dt):
+        return ""
+    monday = dt.normalize() - pd.Timedelta(days=int(dt.weekday()))
+    return monday.strftime("%Y-%m-%d")
+
+
+def _name_parts_for_join(value: str | float | None) -> list[str]:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return []
+    text = str(value).strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    text = text.replace(".", "")
+    text = text.replace("-", "_")
+    text = re.sub(r"[^a-z_\s]", "", text)
+    return [p for p in text.split() if p]
+
+
+def player_join_keys(value: str | float | None) -> list[str]:
+    """Candidate Last-F keys. Full names emit last-token and last-two-token surnames."""
+    parts = _name_parts_for_join(value)
+    if not parts:
+        return []
+    keys: list[str] = []
+
+    def _add(key: str) -> None:
+        key = key.strip()
+        if key and key not in keys:
+            keys.append(key)
+
+    if len(parts) == 1:
+        _add(parts[0])
+        return keys
+
+    last = parts[-1]
+    if len(last) <= 2:
+        _add(f"{' '.join(parts[:-1])} {last[0]}")
+        return keys
+
+    i = len(parts) - 1
+    while i > 1 and parts[i - 1] in _SURNAME_PARTICLES:
+        i -= 1
+    _add(f"{' '.join(parts[i:])} {parts[0][0]}")
+    if len(parts) >= 3:
+        _add(f"{parts[-2]} {parts[-1]} {parts[0][0]}")
+    return keys
+
+
+def player_join_key(value: str | float | None) -> str:
+    """Unify 'Carlos Alcaraz' and 'Alcaraz C.' / 'Alcaraz C.M.' to 'alcaraz c'."""
+    keys = player_join_keys(value)
+    return keys[0] if keys else ""
+
+
+def identity_match_key(date: object, player_a: object, player_b: object) -> str:
+    """Week-level join key that matches Sackmann full names to Last F. odds names."""
+    week = week_monday(date)
+    p1, p2 = sorted([player_join_key(player_a), player_join_key(player_b)])
+    return f"{week}|{p1}|{p2}"
+
+
+def identity_match_keys(date: object, player_a: object, player_b: object) -> list[str]:
+    """Primary week key plus previous Monday (Slam week 2) and surname variants."""
+    weeks = [week_monday(date)]
+    dt = pd.to_datetime(date, errors="coerce")
+    if pd.notna(dt):
+        prev = dt.normalize() - pd.Timedelta(days=int(dt.weekday()) + 7)
+        prev_s = prev.strftime("%Y-%m-%d")
+        if prev_s not in weeks:
+            weeks.append(prev_s)
+    keys: list[str] = []
+    for week in weeks:
+        if not week:
+            continue
+        for pa in player_join_keys(player_a):
+            for pb in player_join_keys(player_b):
+                p1, p2 = sorted([pa, pb])
+                key = f"{week}|{p1}|{p2}"
+                if key not in keys:
+                    keys.append(key)
+    return keys
+
+
 def clean_player_name(value: str | float | None) -> str:
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return ""
