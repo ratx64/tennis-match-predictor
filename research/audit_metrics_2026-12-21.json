@@ -1,0 +1,89 @@
+{
+  "audit_date": "2026-12-21",
+  "host": "vmi3162259",
+  "git_head": "b8530bc",
+  "notes": "Measured on the live Contabo VPS. filter_edge/summary.json is a 2026-09-21 freeze; weekly backtest_predictions.csv from 2026-12-20 has zero odds.",
+  "master_matches": {
+    "path": "data/master_matches.csv",
+    "mtime_utc": "2026-12-21T06:31:39Z",
+    "n": 1047361,
+    "odds_col": "best_odds_w",
+    "n_with_odds": 69098,
+    "pct_with_odds": 0.065973,
+    "by_source": {
+      "sackmann": {"n": 978263, "n_with_odds": 0},
+      "kaggle:atp_tennis.csv": {"n": 69098, "n_with_odds": 69098}
+    },
+    "name_samples": {
+      "sackmann": "Spencer William Gore",
+      "kaggle": "Santoro F."
+    },
+    "has_best_odds_w": true,
+    "has_w_odds": false,
+    "has_p1_odds": false,
+    "has_score": false,
+    "has_comment": false
+  },
+  "model_matches": {
+    "path": "data/model_matches.csv",
+    "mtime_utc": "2026-12-21T06:40:16Z",
+    "n": 1008960,
+    "unique_match_id": 504480,
+    "dual_orientation_extra_rows": 504480,
+    "p1_odds_nonnull": 0,
+    "market_fair_p1_eq_0_5": 1008960,
+    "market_fair_p1_eq_0_5_pct": 1.0
+  },
+  "weekly_backtest_2026_12_20": {
+    "backtest_predictions_n": 438604,
+    "unique_match_id": 219302,
+    "match_id_copies_max": 2,
+    "p1_odds_nonnull": 0,
+    "best_bets_n": 0,
+    "summary_accuracy": 0.6904930187595189,
+    "summary_brier": 0.19869623685016324,
+    "summary_best_filter_n_bets": 0
+  },
+  "training_metrics_2026_12_20": {
+    "raw_accuracy": 0.6214039125431531,
+    "raw_log_loss": 0.6463339401620338,
+    "raw_brier": 0.22764471875212428,
+    "market_accuracy": 0.5,
+    "market_log_loss": 0.6931471805599453,
+    "market_brier": 0.25,
+    "market_blend_weight": 0.25,
+    "blend_log_loss": 0.6436087003130063
+  },
+  "locked_live_filter_2026_09_21": {
+    "source": "data/backtest/filter_edge/summary.json",
+    "mtime_utc": "2026-09-21T09:33:21Z",
+    "n_bets": 2707,
+    "win_rate": 0.4909,
+    "avg_pred": 0.689,
+    "roi_flat": -0.0992,
+    "profit_units": -268.57,
+    "roi_ci_lo": -0.1294,
+    "roi_ci_hi": -0.0661,
+    "max_dd": -291.5,
+    "n_positive_ci_cells": 0
+  },
+  "paper_ledger": {
+    "n": 118,
+    "wins": 70,
+    "losses": 48,
+    "pnl_units": 19.39,
+    "roi": 0.1643,
+    "last_settle": "2026-12-12",
+    "open_bets": 0,
+    "gate_token": "HOLD_FILTERS"
+  },
+  "prediction_history": {
+    "n": 2307,
+    "correct": 1001,
+    "incorrect": 517,
+    "pending": 789,
+    "pending_wta": 652,
+    "pending_atp": 137,
+    "accuracy_resolved": 0.6594
+  }
+}

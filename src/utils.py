@@ -66,6 +66,62 @@ def normalize_surface(value: str | float | None) -> str:
     return "Hard"
 
 
+# Odds API v4 events have no surface field. Map known ATP/WTA slugs; unknown
+# tour keys stay Hard (indoor/hard 250s) rather than being dropped.
+_CLAY_SPORT_TOKENS = (
+    "french_open",
+    "roland_garros",
+    "italian_open",
+    "madrid",
+    "rome",
+    "monte_carlo",
+    "barcelona",
+    "hamburg",
+    "buenos_aires",
+    "rio_open",
+    "bastad",
+    "umag",
+    "gstaad",
+    "kitzbuhel",
+    "kitzbühel",
+    "geneva",
+    "lyon",
+    "estoril",
+    "bucharest",
+    "munich",
+    "santiago",
+    "cordoba",
+    "houston",
+    "marrakech",
+    "casablanca",
+)
+_GRASS_SPORT_TOKENS = (
+    "wimbledon",
+    "queens",
+    "queen_s",
+    "halle",
+    "stuttgart",
+    "hertogenbosch",
+    "s_hertogenbosch",
+    "eastbourne",
+    "mallorca",
+    "newport",
+    "s-hertogenbosch",
+)
+
+
+def surface_from_sport_key(sport_key: str | None, fallback: str = "Hard") -> str:
+    """Best-effort surface from an Odds API sport_key (e.g. tennis_atp_french_open)."""
+    key = str(sport_key or "").strip().lower()
+    if not key:
+        return normalize_surface(fallback)
+    if any(tok in key for tok in _CLAY_SPORT_TOKENS):
+        return "Clay"
+    if any(tok in key for tok in _GRASS_SPORT_TOKENS):
+        return "Grass"
+    return normalize_surface(fallback)
+
+
 def clean_player_name(value: str | float | None) -> str:
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return ""

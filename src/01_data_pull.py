@@ -23,6 +23,7 @@ from src.utils import (
     parse_date,
     redact_secrets,
     remove_vig_two_way,
+    surface_from_sport_key,
 )
 
 UPCOMING_COLUMNS = [
@@ -853,7 +854,9 @@ def scrape_upcoming_with_odds() -> pd.DataFrame:
                     "event_id": event.get("id"),
                     "sport_key": sport,
                     "commence_time": event.get("commence_time"),
-                    "surface": event.get("surface", "Hard"),
+                    "surface": surface_from_sport_key(
+                        sport, fallback=str(event.get("surface") or "Hard")
+                    ),
                     "p1": p1,
                     "p2": p2,
                     "p1_best_odds": odds_1,

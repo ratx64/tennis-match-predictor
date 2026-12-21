@@ -88,10 +88,19 @@ _MASTER_KEEP_COLS = [
     "w_bpFaced",
     "l_bpFaced",
     "minutes",
+    # master_matches.csv (01_data_pull) writes best_odds_* / fair_prob_*.
+    # w_odds / p1_odds are kept as aliases if an older extract still uses them.
+    "best_odds_w",
+    "best_odds_l",
+    "fair_prob_w",
+    "fair_prob_l",
     "w_odds",
     "l_odds",
     "p1_odds",
     "p2_odds",
+    "source",
+    "tourney_level",
+    "tourney_name",
 ]
 
 

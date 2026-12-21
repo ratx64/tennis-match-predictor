@@ -85,7 +85,11 @@ def _to_num(series: pd.Series) -> pd.Series:
 def _ensure_odds(df: pd.DataFrame, master_path: Path) -> pd.DataFrame:
     needed = {"p1_odds", "p2_odds", "p1_bookie_implied", "p2_bookie_implied"}
     if needed.issubset(set(df.columns)):
-        return df
+        p1 = pd.to_numeric(df["p1_odds"], errors="coerce")
+        if p1.notna().any():
+            return df
+        # Column exists but is all-NaN (02_features dropped best_odds_* via
+        # _MASTER_KEEP_COLS). Fall through and re-merge from master_matches.
 
     if not master_path.exists() or "match_id" not in df.columns:
         return df

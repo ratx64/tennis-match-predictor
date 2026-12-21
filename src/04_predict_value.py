@@ -20,6 +20,7 @@ from src.utils import (
     get_current_bankroll,
     normalize_surface,
     remove_vig_two_way,
+    surface_from_sport_key,
 )
 
 
@@ -113,7 +114,12 @@ def load_upcoming(path: Path) -> pd.DataFrame:
     if "commence_time" not in df.columns:
         df["commence_time"] = pd.Timestamp.now("UTC")
 
-    df["surface"] = df["surface"].map(normalize_surface)
+    raw_surface = df["surface"].map(normalize_surface)
+    if "sport_key" in df.columns:
+        mapped = df["sport_key"].map(lambda k: surface_from_sport_key(k, fallback="Hard"))
+        df["surface"] = np.where(mapped.ne("Hard"), mapped, raw_surface)
+    else:
+        df["surface"] = raw_surface
     df["commence_time"] = pd.to_datetime(df["commence_time"], errors="coerce")
     df["p1_best_odds"] = pd.to_numeric(df["p1_best_odds"], errors="coerce")
     df["p2_best_odds"] = pd.to_numeric(df["p2_best_odds"], errors="coerce")
