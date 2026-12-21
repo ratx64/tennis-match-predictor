@@ -16,8 +16,8 @@ Paper-stage value filters after residual/edge research. **Not final / not min-ma
 
 ## Settlement
 
-1. Odds API scores (`daysFrom` capped at **3** — API returns 422 above that) for recent events  
-2. **Historical** match to `master_matches` for older singles (`src/settle_historical.py`)  
+1. Odds API scores (`daysFrom` capped at **3** — API returns 422 above that) for recent events. Score pulls use open-bet sport keys, or pending `prediction_history` rows whose `commence_time` is within those 3 days. Older pending keys do not trigger pulls.  
+2. **Historical** match to `master_matches` for older singles (`src/settle_historical.py`) and for pending ATP `prediction_history` rows (WTA stays pending: master is ATP-only).  
 3. Expire stale unresolvable opens / parlays (void) after **5 days** by default (`--expire-days`)
 
 Morning pipeline registers open bets **before** expire-open so bankroll is not wiped first.

@@ -271,15 +271,25 @@ def main() -> None:
         if "event_id" in active.columns:
             active = active[active["event_id"].astype(str).ne("PARLAY")]
         sport_keys.update(active.get("sport_key", pd.Series(dtype=str)).dropna().astype(str).tolist())
-    # Prefer open-bet sports. Only spend leftover settle quota on prediction history.
-    pending_keys = set(pending_prediction_sport_keys())
+    # Prefer open-bet sports. Only spend leftover settle quota on *recent*
+    # prediction history. Odds API scores only cover ~3 days, so stale pending
+    # keys (French Open, etc.) must not trigger score pulls.
+    api_days = max(1, min(int(args.days_from), 3))
+    recent_pending_keys = pending_prediction_sport_keys(max_age_days=api_days)
     if sport_keys:
         _print(f"Settle sport keys from open bets: {sorted(sport_keys)}")
-    elif pending_keys:
-        # Cap prediction-only score pulls so a quiet book doesn't burn the day.
-        capped = sorted(pending_keys)[: max(1, int(getattr(settings, "odds_max_sport_pulls_per_run", 6)))]
+    elif recent_pending_keys:
+        max_pulls = max(1, int(getattr(settings, "odds_max_sport_pulls_per_run", 2)))
+        capped = sorted(recent_pending_keys)[:max_pulls]
         sport_keys.update(capped)
-        _print(f"No open bets; settling prediction history for: {capped}")
+        _print(f"No open bets; settling recent prediction history for: {capped}")
+    else:
+        stale_keys = pending_prediction_sport_keys()
+        if stale_keys:
+            _print(
+                f"Skipping prediction score pulls: {len(stale_keys)} pending sport key(s) "
+                f"are older than daysFrom={api_days} ({sorted(stale_keys)[:8]})"
+            )
 
     event_map = _build_event_map(sport_keys, days_from=args.days_from) if sport_keys else {}
     prediction_resolved = settle_prediction_history(event_map)
@@ -340,6 +350,17 @@ def main() -> None:
                     )
     except Exception as exc:  # noqa: BLE001
         _print(f"Historical settle skipped: {_safe_error_message(exc)}")
+
+    try:
+        from src.settle_historical import DEFAULT_DAY_WINDOW, settle_predictions_from_master
+
+        hist_pred = settle_predictions_from_master(day_window=DEFAULT_DAY_WINDOW)
+        if hist_pred:
+            _print(
+                f"Prediction history historically resolved: {hist_pred} -> {settings.prediction_history_path}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        _print(f"Historical prediction settle skipped: {_safe_error_message(exc)}")
 
     if resolved.empty:
         return

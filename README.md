@@ -320,7 +320,7 @@ python src/05_bankroll.py
 
 Bankroll ledger/state is persisted in `data/moneyball.db` when SQLite mode is enabled (plus CSV snapshots such as `bankroll.csv` and `data/daily_accuracy.csv` for easy inspection).
 Daily accuracy tracking is saved to `data/daily_accuracy.csv`.
-Prediction history is saved to `data/prediction_history.csv` and includes every scored match, the predicted winner, and the resolved correct/incorrect outcome once scores are available.
+Prediction history is saved to `data/prediction_history.csv` and includes every scored match, the predicted winner, and the resolved correct/incorrect outcome once scores are available. Recent rows settle from Odds API scores (`daysFrom` ≤ 3); older ATP rows settle from `master_matches`. WTA rows stay pending because master is ATP-only.
 Unit paper ledger: `data/paper_ledger.csv`.
 
 ### Paper / edge tooling
@@ -350,8 +350,8 @@ Weekly ROI systemd timer (if installed): `moneyball-weekly-roi.timer` (Mondays).
 - `src/04_predict_value.py`: upcoming scoring + value selection + staking + paper fields
 - `src/05_bankroll.py`: open/settled bet and bankroll management + paper unit settle
 - `src/06_backtest.py`: walk-forward backtest and calibration artifacts
-- `src/07_auto_settle.py`: end-of-day auto result resolution from Odds API scores
-- `src/settle_historical.py`: historical / backlog settlement helper
+- `src/07_auto_settle.py`: EOD auto result resolution from Odds API scores (recent events only) plus historical ATP prediction backfill
+- `src/settle_historical.py`: historical / backlog settlement for open singles and pending ATP predictions
 - `src/prediction_tracking.py`: prediction history helpers
 - `src/storage.py`: SQLite storage adapter and CSV bootstrap/snapshot helpers
 - `src/08_scheduler.py`: resilient 24/7 scheduler (daily pipelines + weekly controls + Telegram)

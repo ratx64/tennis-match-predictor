@@ -152,18 +152,46 @@ def append_prediction_history(
     return int(added)
 
 
-def pending_prediction_sport_keys(path: Path = settings.prediction_history_path) -> set[str]:
+def _pending_predictions(history: pd.DataFrame) -> pd.DataFrame:
+    if history.empty:
+        return history.copy()
+    pending = history.copy()
+    if "result" in pending.columns:
+        pending = pending[pending["result"].fillna("pending").astype(str).str.lower().eq("pending")]
+    return pending
+
+
+def pending_prediction_sport_keys(
+    path: Path = settings.prediction_history_path,
+    *,
+    max_age_days: int | None = None,
+    now: datetime | None = None,
+) -> set[str]:
+    """Sport keys for pending scored events.
+
+    When max_age_days is set, only rows whose commence_time is within that many
+    days of now are included. Unparseable commence_time is dropped in that mode
+    so stale/unknown events cannot trigger Odds API score pulls.
+    """
     history = load_prediction_history(path)
     if history.empty or "sport_key" not in history.columns:
         return set()
 
-    pending = history.copy()
-    if "result" in pending.columns:
-        pending = pending[pending["result"].fillna("pending").astype(str).str.lower().eq("pending")]
+    pending = _pending_predictions(history)
     if "event_id" in pending.columns:
         pending = pending[pending["event_id"].astype(str).str.strip().ne("")]
 
-    return set(pending["sport_key"].dropna().astype(str).str.strip().replace("", np.nan).dropna().tolist())
+    if max_age_days is not None:
+        commence = pd.to_datetime(pending.get("commence_time"), errors="coerce", utc=True)
+        now_utc = now or datetime.now(timezone.utc)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        cutoff = pd.Timestamp(now_utc) - pd.Timedelta(days=max(0, int(max_age_days)))
+        pending = pending.loc[commence.notna() & (commence >= cutoff)]
+
+    return set(
+        pending["sport_key"].dropna().astype(str).str.strip().replace("", np.nan).dropna().tolist()
+    )
 
 
 def settle_prediction_history(
@@ -213,6 +241,69 @@ def settle_prediction_history(
         save_prediction_history(updated, path)
 
     return resolved_count
+
+
+def apply_prediction_winners(
+    winners_by_id: dict[str, str],
+    path: Path = settings.prediction_history_path,
+    *,
+    resolved_at_by_id: dict[str, str] | None = None,
+) -> int:
+    """Resolve pending prediction_id rows from a winner map. No Odds API."""
+    if not winners_by_id:
+        return 0
+
+    history = load_prediction_history(path)
+    if history.empty or "prediction_id" not in history.columns:
+        return 0
+
+    updated, resolved_count = apply_winners_to_history(
+        history, winners_by_id, resolved_at_by_id=resolved_at_by_id
+    )
+    if resolved_count:
+        save_prediction_history(updated, path)
+    return resolved_count
+
+
+def apply_winners_to_history(
+    history: pd.DataFrame,
+    winners_by_id: dict[str, str],
+    *,
+    resolved_at: str | None = None,
+    resolved_at_by_id: dict[str, str] | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Pure apply of winner names onto pending prediction rows."""
+    if history.empty or not winners_by_id:
+        return history.copy() if not history.empty else history, 0
+
+    updated = history.copy()
+    for col in PREDICTION_COLUMNS:
+        if col not in updated.columns:
+            updated[col] = np.nan
+    for col in ("result", "winner", "predicted_correct", "resolved_at"):
+        updated[col] = updated[col].astype("object")
+
+    pending_mask = updated["result"].fillna("pending").astype(str).str.lower().eq("pending")
+    default_stamp = resolved_at or pd.Timestamp.now("UTC").isoformat()
+    stamps = resolved_at_by_id or {}
+    resolved_count = 0
+
+    for idx, row in updated[pending_mask].iterrows():
+        pid = str(row.get("prediction_id", "")).strip()
+        if not pid:
+            continue
+        winner = str(winners_by_id.get(pid, "") or "").strip()
+        if not winner:
+            continue
+        correct = clean_player_name(winner) == clean_player_name(str(row.get("predicted_winner", "")))
+        stamp = str(stamps.get(pid) or "").strip() or default_stamp
+        updated.at[idx, "result"] = "correct" if correct else "incorrect"
+        updated.at[idx, "winner"] = winner
+        updated.at[idx, "predicted_correct"] = bool(correct)
+        updated.at[idx, "resolved_at"] = stamp
+        resolved_count += 1
+
+    return updated, resolved_count
 
 
 def _period_bounds(period: str, now: datetime) -> tuple[datetime, str]:

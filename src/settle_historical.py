@@ -104,7 +104,7 @@ def _load_master_index(
 
 
 def _bet_day(row: pd.Series) -> pd.Timestamp | None:
-    for col in ("commence_time", "bet_date", "generated_at"):
+    for col in ("commence_time", "bet_date", "prediction_date", "generated_at"):
         if col not in row.index:
             continue
         dt = pd.to_datetime(row.get(col), errors="coerce", utc=True)
@@ -273,6 +273,173 @@ def resolve_open_bets_from_master(
     return pd.DataFrame(rows).drop_duplicates(subset=["bet_id"], keep="last")
 
 
+def _prepare_master_for_match(master: pd.DataFrame) -> pd.DataFrame:
+    if master.empty:
+        return master
+    out = master.copy()
+    if "w" not in out.columns:
+        out["w"] = out["winner_name"].map(clean_player_name)
+    if "l" not in out.columns:
+        out["l"] = out["loser_name"].map(clean_player_name)
+    if "day" not in out.columns:
+        out["day"] = pd.to_datetime(out.get("match_date"), errors="coerce").dt.normalize()
+    return out.dropna(subset=["day", "winner_name", "loser_name"])
+
+
+def resolve_predictions_from_master(
+    history: pd.DataFrame,
+    master: pd.DataFrame,
+    *,
+    day_window: int = DEFAULT_DAY_WINDOW,
+) -> pd.DataFrame:
+    """Match pending ATP predictions to master_matches winners.
+
+    Winner is emitted as the prediction's p1/p2 string so apply_winners_to_history
+    can compare it to predicted_winner without Last-F. vs full-name mismatch.
+    WTA rows are skipped: master_matches is ATP (Sackmann/TML).
+    """
+    if history.empty or master.empty or "prediction_id" not in history.columns:
+        return pd.DataFrame()
+
+    pending = history.copy()
+    if "result" in pending.columns:
+        pending = pending[pending["result"].fillna("pending").astype(str).str.lower().eq("pending")]
+    if pending.empty:
+        return pd.DataFrame()
+    if "sport_key" in pending.columns:
+        is_wta = pending["sport_key"].astype(str).str.contains("wta", case=False, na=False)
+        pending = pending[~is_wta]
+    pending = pending.dropna(subset=["prediction_id"])
+    if pending.empty:
+        return pd.DataFrame()
+
+    master = _prepare_master_for_match(master)
+    if master.empty:
+        return pd.DataFrame()
+
+    rows: list[dict[str, object]] = []
+    for _, pred in pending.iterrows():
+        p1 = str(pred.get("p1") or "").strip()
+        p2 = str(pred.get("p2") or "").strip()
+        if not _name_tokens(p1) or not _name_tokens(p2):
+            continue
+        day = _bet_day(pred)
+        if day is None:
+            continue
+        lo = day - pd.Timedelta(days=day_window)
+        hi = day + pd.Timedelta(days=day_window)
+        window = master[(master["day"] >= lo) & (master["day"] <= hi)]
+        if window.empty:
+            continue
+        matched_rows = [
+            row
+            for row in window.to_dict(orient="records")
+            if _same_pair(p1, p2, row.get("winner_name"), row.get("loser_name"))
+        ]
+        if not matched_rows:
+            continue
+        matched = pd.DataFrame(matched_rows)
+        matched = matched.assign(_dist=(pd.to_datetime(matched["day"]) - day).abs())
+        hit = matched.sort_values("_dist").iloc[0]
+        master_winner = str(hit["winner_name"])
+        if _same_player(p1, master_winner):
+            winner_out = p1
+        elif _same_player(p2, master_winner):
+            winner_out = p2
+        else:
+            continue
+        commence = pd.to_datetime(pred.get("commence_time"), errors="coerce", utc=True)
+        resolved_at = (
+            commence.isoformat()
+            if pd.notna(commence)
+            else (day.tz_localize("UTC").isoformat() if day.tzinfo is None else day.isoformat())
+        )
+        rows.append(
+            {
+                "prediction_id": str(pred.get("prediction_id")),
+                "winner": winner_out,
+                "source": "master_matches_historical",
+                "resolved_at": resolved_at,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).drop_duplicates(subset=["prediction_id"], keep="last")
+
+
+def settle_predictions_from_master(
+    *,
+    day_window: int = DEFAULT_DAY_WINDOW,
+    dry_run: bool = False,
+) -> int:
+    """Resolve pending prediction_history rows from master_matches. No Odds API.
+
+    Returns the number of newly resolved predictions (0 on dry_run, which still
+    prints the would-be count via the caller).
+    """
+    from src.prediction_tracking import apply_prediction_winners, load_prediction_history
+
+    history = load_prediction_history()
+    if history.empty:
+        _print("Prediction history empty; skipped historical prediction settle")
+        return 0
+
+    pending = history.copy()
+    if "result" in pending.columns:
+        pending = pending[pending["result"].fillna("pending").astype(str).str.lower().eq("pending")]
+    if "sport_key" in pending.columns:
+        is_wta = pending["sport_key"].astype(str).str.contains("wta", case=False, na=False)
+        atp_pending = pending[~is_wta]
+        wta_pending_n = int(is_wta.sum())
+    else:
+        atp_pending = pending
+        wta_pending_n = 0
+
+    days: list[pd.Timestamp] = []
+    for _, row in atp_pending.iterrows():
+        day = _bet_day(row)
+        if day is not None:
+            days.append(day)
+    if not days:
+        _print(
+            f"No dated ATP pending predictions to settle historically "
+            f"(pending={len(pending)}, wta_left={wta_pending_n})"
+        )
+        return 0
+
+    window = pd.Timedelta(days=max(int(day_window), 0))
+    min_day = (min(days) - window).normalize()
+    max_day = (max(days) + window).normalize() + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+    _print(
+        f"Prediction master window {min_day.date()} .. {max_day.date()} "
+        f"(atp_pending={len(atp_pending)}, wta_left={wta_pending_n})"
+    )
+    master = _load_master_index(
+        settings.master_matches_path,
+        min_day=min_day,
+        max_day=max_day,
+    )
+    _print(f"Prediction master rows in window: {len(master)}")
+    resolved = resolve_predictions_from_master(history, master, day_window=day_window)
+    _print(f"Predictions historically matched: {len(resolved)}")
+    if resolved.empty:
+        return 0
+    if dry_run:
+        return int(len(resolved))
+
+    records = resolved.to_dict(orient="records")
+    winners = {str(row["prediction_id"]): str(row["winner"]) for row in records}
+    stamps = {
+        str(row["prediction_id"]): str(row["resolved_at"])
+        for row in records
+        if str(row.get("resolved_at") or "").strip()
+    }
+    applied = apply_prediction_winners(winners, resolved_at_by_id=stamps)
+    _print(f"Prediction history historically resolved: {applied}")
+    return int(applied)
+
+
 def expire_stale_open_bets(
     open_bets: pd.DataFrame,
     *,
@@ -353,6 +520,16 @@ def main() -> None:
     parser.add_argument("--expire-days", type=int, default=5)
     parser.add_argument("--no-expire", action="store_true")
     parser.add_argument("--apply-bankroll", action="store_true", help="Also run 05_bankroll settle")
+    parser.add_argument(
+        "--no-predictions",
+        action="store_true",
+        help="Skip settling prediction_history from master_matches",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Match open bets and predictions but do not write ledgers or history",
+    )
     args = parser.parse_args()
 
     if use_sqlite_storage():
@@ -381,13 +558,21 @@ def main() -> None:
     _print(f"Historically matched: {len(resolved)}")
     newly = pd.DataFrame()
     if not resolved.empty:
-        newly = append_settled(resolved, settled_path)
-        wins = int((newly["result"] == "win").sum()) if not newly.empty else 0
-        losses = int((newly["result"] == "loss").sum()) if not newly.empty else 0
-        _print(f"New settled rows: {len(newly)} (wins={wins}, losses={losses})")
+        if args.dry_run:
+            _print(f"Dry-run: would settle {len(resolved)} open bets")
+        else:
+            newly = append_settled(resolved, settled_path)
+            wins = int((newly["result"] == "win").sum()) if not newly.empty else 0
+            losses = int((newly["result"] == "loss").sum()) if not newly.empty else 0
+            _print(f"New settled rows: {len(newly)} (wins={wins}, losses={losses})")
+
+    if not args.no_predictions:
+        pred_n = settle_predictions_from_master(day_window=args.day_window, dry_run=args.dry_run)
+        if args.dry_run:
+            _print(f"Dry-run: would resolve {pred_n} prediction_history rows from master_matches")
 
     # Apply bankroll/paper BEFORE expiring leftovers so matched opens still settle.
-    if args.apply_bankroll:
+    if args.apply_bankroll and not args.dry_run:
         import importlib.util
 
         bankroll_mod_path = ROOT / "src" / "05_bankroll.py"
@@ -401,7 +586,7 @@ def main() -> None:
         mod.write_daily_accuracy(settings.bankroll_path)
         _print("Bankroll ledger updated from historical settlements")
 
-    if args.no_expire:
+    if args.no_expire or args.dry_run:
         return
     if master.empty or "match_date" not in master.columns:
         _print("Skipped expire; master match index is empty")
