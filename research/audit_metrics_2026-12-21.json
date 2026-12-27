@@ -1,8 +1,8 @@
 {
   "audit_date": "2026-12-21",
-  "host": "vmi3162259",
+  "host": "production",
   "git_head": "b8530bc",
-  "notes": "Measured on the live Contabo VPS. filter_edge/summary.json is a 2026-09-21 freeze; weekly backtest_predictions.csv from 2026-12-20 has zero odds.",
+  "notes": "Measured on the live production VPS. filter_edge/summary.json is a 2026-09-21 freeze; weekly backtest_predictions.csv from 2026-12-20 has zero odds.",
   "master_matches": {
     "path": "data/master_matches.csv",
     "mtime_utc": "2026-12-21T06:31:39Z",

@@ -1,5 +1,7 @@
 # Tennis paper trade / accuracy tracking
 
+**Archived 28 December 2026.** Paper trading is stopped. This page documents the filters that were live. Gate 1 rejected a market-residual challenger versus the no-vig market; see [`research/`](../research/).
+
 ## Filters (live defaults in `config.py`)
 
 Paper-stage value filters after residual/edge research. **Not final / not min-maxed** — re-evaluate after ~100+ settled unit bets.
@@ -23,7 +25,7 @@ Paper-stage value filters after residual/edge research. **Not final / not min-ma
 Morning pipeline registers open bets **before** expire-open so bankroll is not wiped first.
 
 ```bash
-cd /opt/moneyball-tennis-bets   # or your install path
+cd /path/to/moneyball-tennis-bets   # or your install path
 ./venv/bin/python src/settle_historical.py --apply-bankroll --expire-days 14
 ./venv/bin/python src/07_auto_settle.py --days-from 3
 ./venv/bin/python src/05_bankroll.py

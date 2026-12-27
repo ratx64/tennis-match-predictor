@@ -1,6 +1,6 @@
 # VPS addendum (2026-12-21)
 
-The forensic audit was written against a local clone whose `model_matches.csv` still dated **2026-03-29** (pre-`3c12705`) and whose `paper_ledger.csv` / `prediction_history.csv` were gitignored. This host is the live Contabo VPS (`vmi3162259`), git `b8530bc`, measured 2026-12-21.
+The forensic audit was written against a local clone whose `model_matches.csv` still dated **2026-03-29** (pre-`3c12705`) and whose `paper_ledger.csv` / `prediction_history.csv` were gitignored. This host is the live production VPS, git `b8530bc`, measured 2026-12-21.
 
 Frozen numbers: [audit_metrics_2026-12-21.json](audit_metrics_2026-12-21.json).
 

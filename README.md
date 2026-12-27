@@ -1,6 +1,10 @@
 # Moneyball Tennis BetBot v2.0
 
-Turnkey ATP value-bet pipeline for VPS production:
+> **Archived 28 December 2026.** Portfolio / research example. Live paper trading, the systemd scheduler, and ops cron are stopped.
+>
+> Nested walk-forward **Gate 1 REJECT**: an L2 market-residual logit vs Power no-vig market on repaired 2015+ ATP odds matches, combined OOS N=10,538, ΔLogLoss −0.00002, Diebold–Mariano p=0.46. Frozen λ=1000 or pure market in 43/48 windows. Locked live-filter backtest n=2,707, ROI −0.0992, CI entirely below 0. Bookmaker prices already contained the signal. Full write-up: [`research/`](research/).
+
+ATP value-bet pipeline (example / research code):
 
 - historical match ingestion (Jeff Sackmann tennis_atp, multi-remote fallback + optional TennisMyLife overlays + optional Kaggle)
 - historical odds merge (tennis-data.co.uk; pull failures are non-fatal when local CSVs exist)
@@ -8,7 +12,7 @@ Turnkey ATP value-bet pipeline for VPS production:
 - weekly probability model training (optional **market-residual** target for value-oriented fit)
 - daily value-bet filtering against live bookie odds + isotonic / blend options
 - bankroll logging, **unit paper ledger**, accuracy history, Streamlit dashboard
-- 24/7 systemd scheduler (morning + EOD), healthcheck cron, weekly paper ROI report
+- 24/7 systemd scheduler (morning + EOD), healthcheck cron, weekly paper ROI report — **disabled on archive**
 
 ### Score vs value / paper
 
